@@ -12,9 +12,12 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
+	"path/filepath"
 	"runtime/debug"
+	"slices"
 
 	"github.com/surya-8143/raftscope/internal/raft"
+	"github.com/surya-8143/raftscope/internal/storage"
 )
 
 // Options configures a Cluster.
@@ -31,6 +34,17 @@ type Options struct {
 	MaxInflightMsgs int
 	MaxSizePerMsg   uint64
 
+	// CrashMidReady is the probability that a node crashes while it is
+	// persisting a Ready, before the fsync completes. The term/vote file
+	// is replaced atomically or not at all, and any prefix of the unsynced
+	// WAL records survives; nothing from that Ready is sent or applied.
+	CrashMidReady float64
+	// DiskDir, if set, mirrors every node's persisted state onto real
+	// on-disk storage (internal/storage) under DiskDir/<node>. On every
+	// restart the node boots from what the disk recovers, and the run
+	// fails if that differs from what the model says was made durable.
+	DiskDir string
+
 	// Trace, if set, receives a line for every delivered message and
 	// every state change. Useful when replaying a failing seed.
 	Trace func(format string, args ...any)
@@ -39,7 +53,8 @@ type Options struct {
 type simNode struct {
 	id      raft.NodeID
 	raft    *raft.Raft // nil while crashed
-	storage memStorage
+	storage memStorage // the model of what is durable
+	disk    *storage.Storage
 
 	// Volatile observations of the current incarnation.
 	state      raft.StateType
@@ -66,6 +81,8 @@ type Cluster struct {
 
 	sent    map[raft.MessageType]int
 	dropped int
+	// MidReadyCrashes counts crashes injected while persisting.
+	MidReadyCrashes int
 
 	check *checker
 	err   error
@@ -112,6 +129,25 @@ func (c *Cluster) node(id raft.NodeID) *simNode { return c.nodes[id-1] }
 
 // start boots a node from its stable storage.
 func (c *Cluster) start(n *simNode) {
+	hs, ents := n.storage.hs, n.storage.ents
+	if c.opts.DiskDir != "" {
+		if n.disk != nil {
+			n.disk.Close()
+		}
+		d, st, err := storage.Open(filepath.Join(c.opts.DiskDir, n.id.String()),
+			storage.Options{NoSync: true, SegmentSize: 16 << 10})
+		if err != nil {
+			c.fail(fmt.Errorf("%v: open storage: %w", n.id, err))
+			return
+		}
+		n.disk = d
+		if st.HardState != hs || !slices.EqualFunc(st.Entries, ents, sameEntry) {
+			c.fail(fmt.Errorf("%v: disk recovered %+v with %d entries, model has %+v with %d entries",
+				n.id, st.HardState, len(st.Entries), hs, len(ents)))
+			return
+		}
+		hs, ents = st.HardState, st.Entries
+	}
 	r, err := raft.New(raft.Config{
 		ID:              n.id,
 		Peers:           c.peers(),
@@ -119,8 +155,8 @@ func (c *Cluster) start(n *simNode) {
 		HeartbeatTick:   c.opts.HeartbeatTick,
 		MaxInflightMsgs: c.opts.MaxInflightMsgs,
 		MaxSizePerMsg:   c.opts.MaxSizePerMsg,
-		HardState:       n.storage.hs,
-		Entries:         n.storage.ents,
+		HardState:       hs,
+		Entries:         ents,
 		Rand:            rand.New(rand.NewPCG(c.rng.Uint64(), uint64(n.id))),
 	})
 	if err != nil {
@@ -129,8 +165,8 @@ func (c *Cluster) start(n *simNode) {
 	}
 	n.raft = r
 	n.state = raft.StateFollower
-	n.term = n.storage.hs.Term
-	n.lastCommit = n.storage.hs.Commit
+	n.term = hs.Term
+	n.lastCommit = hs.Commit
 	n.applied = n.applied[:0]
 	c.handleReady(n)
 }
@@ -207,16 +243,19 @@ func (c *Cluster) RunUntil(maxTicks int, cond func() bool) bool {
 // handleReady drains a node's Ready queue in the order a real driver must:
 // persist, then send, then apply.
 func (c *Cluster) handleReady(n *simNode) {
-	for c.err == nil && n.raft.HasReady() {
+	for c.err == nil && n.raft != nil && n.raft.HasReady() {
 		rd := n.raft.Ready()
+		if rd.MustSync() && c.chance(c.opts.CrashMidReady) {
+			c.crashMidReady(n, rd)
+			return
+		}
 
 		// 1. Persist.
 		prevHS, prevLast := n.storage.hs, n.storage.lastIndex()
+		c.persist(n, rd.HardState, rd.Entries)
 		if !rd.HardState.IsEmpty() {
-			n.storage.hs = rd.HardState
 			n.term = rd.HardState.Term
 		}
-		n.storage.append(rd.Entries)
 		if rd.SoftState != nil {
 			n.state = rd.SoftState.State
 			c.tracef("%v is now %v (term %d, lead %v)", n.id, n.state, n.term, rd.SoftState.Lead)
@@ -234,6 +273,79 @@ func (c *Cluster) handleReady(n *simNode) {
 			n.applied = append(n.applied, e)
 		}
 		n.raft.Advance(rd)
+	}
+}
+
+// persist writes to the durable-state model and, if enabled, to disk.
+func (c *Cluster) persist(n *simNode, hs raft.HardState, ents []raft.Entry) {
+	if !hs.IsEmpty() {
+		n.storage.hs = hs
+	}
+	n.storage.append(ents)
+	if n.disk != nil {
+		if err := n.disk.Save(hs, ents); err != nil {
+			c.fail(fmt.Errorf("%v: save: %w", n.id, err))
+		}
+	}
+}
+
+// crashMidReady crashes n part-way through persisting rd, following the
+// order storage.Save writes in: first the term/vote file (atomically
+// replaced, so all or nothing), then the WAL records (entries, then the
+// commit index), then one fsync. Before that fsync any prefix of the WAL
+// records may have reached the disk.
+func (c *Cluster) crashMidReady(n *simNode, rd raft.Ready) {
+	prev, prevLast := n.storage.hs, n.storage.lastIndex()
+	hs := rd.HardState
+	tvChanged := !hs.IsEmpty() && (hs.Term != prev.Term || hs.Vote != prev.Vote)
+	commitRec := !hs.IsEmpty() && hs.Commit > prev.Commit
+
+	kept := raft.HardState{}
+	var ents []raft.Entry
+	if !tvChanged || c.rng.IntN(2) == 0 {
+		records := len(rd.Entries)
+		if commitRec {
+			records++
+		}
+		k := c.rng.IntN(records + 1)
+		ents = rd.Entries[:min(k, len(rd.Entries))]
+		kept = prev
+		if tvChanged {
+			kept.Term, kept.Vote = hs.Term, hs.Vote
+		}
+		if commitRec && k == records {
+			kept.Commit = hs.Commit
+		}
+		if kept == prev {
+			kept = raft.HardState{}
+		}
+	}
+	c.tracef("%v crashed while persisting: kept %d of %d entries, hard state %+v", n.id, len(ents), len(rd.Entries), kept)
+	c.persist(n, kept, ents)
+	if !kept.IsEmpty() {
+		n.term = kept.Term
+	}
+	// The role change happened in memory before the crash (a leader may
+	// have stepped down and truncated its log), so the checker must see it.
+	if rd.SoftState != nil {
+		n.state = rd.SoftState.State
+	}
+	c.check.afterPersist(n, raft.Ready{SoftState: rd.SoftState, HardState: kept, Entries: ents}, prev, prevLast)
+	c.MidReadyCrashes++
+	c.Crash(n.id)
+}
+
+func sameEntry(a, b raft.Entry) bool {
+	return a.Index == b.Index && a.Term == b.Term && a.Type == b.Type && string(a.Data) == string(b.Data)
+}
+
+// Close releases on-disk storage. Call it when a DiskDir run is over.
+func (c *Cluster) Close() {
+	for _, n := range c.nodes {
+		if n.disk != nil {
+			n.disk.Close()
+			n.disk = nil
+		}
 	}
 }
 
@@ -283,6 +395,11 @@ func (c *Cluster) Crash(id raft.NodeID) {
 	n := c.node(id)
 	n.raft = nil
 	n.applied = nil
+	if n.disk != nil {
+		// The process is gone; its file handles close with it.
+		n.disk.Close()
+		n.disk = nil
+	}
 }
 
 // Restart boots a crashed node from its stable storage.
@@ -366,3 +483,6 @@ func CmdValue(data []byte) (uint64, bool) {
 	}
 	return binary.BigEndian.Uint64(data), true
 }
+
+// SetCrashMidReady changes the probability of crashing while persisting.
+func (c *Cluster) SetCrashMidReady(p float64) { c.opts.CrashMidReady = p }

@@ -64,6 +64,6 @@ func next(id raft.NodeID, k, n int) raft.NodeID {
 // logStats records how much happened in a run, to show tests are not vacuous.
 func (c *testCluster) logStats() {
 	c.t.Helper()
-	c.t.Logf("ticks=%d terms-with-leader=%d committed=%d sent=%d dropped=%d",
-		c.Now(), len(c.Leaders()), c.CommittedIndex(), c.MsgCount(raft.MsgVote, raft.MsgVoteResp, raft.MsgApp, raft.MsgAppResp), c.dropped)
+	c.t.Logf("ticks=%d terms-with-leader=%d committed=%d sent=%d dropped=%d mid-ready-crashes=%d",
+		c.Now(), len(c.Leaders()), c.CommittedIndex(), c.MsgCount(raft.MsgVote, raft.MsgVoteResp, raft.MsgApp, raft.MsgAppResp), c.dropped, c.MidReadyCrashes)
 }

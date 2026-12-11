@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"math/rand/v2"
+	"os"
 	"runtime"
 	"sync"
 	"testing"
@@ -15,8 +16,9 @@ import (
 var (
 	flagSeeds = flag.Int("seeds", 100, "number of seeds TestRandomizedSim runs")
 	flagSeed  = flag.Uint64("seed", 0, "run TestRandomizedSim for this seed only (replay)")
-	flagTrace = flag.Bool("trace", false, "with -seed, log every message and state change")
+	flagTrace = flag.Bool("simtrace", false, "with -seed, log every message and state change")
 	flagTicks = flag.Int("ticks", 3000, "ticks of chaos per TestRandomizedSim seed")
+	flagDisk  = flag.Int("disk-every", 10, "mirror every Nth seed onto real on-disk storage (0: never)")
 )
 
 // TestRandomizedSim runs many randomized executions. Each seed picks a
@@ -26,7 +28,7 @@ var (
 // the cluster must commit a new entry on every node (liveness).
 //
 //	go test ./internal/sim -run TestRandomizedSim -seeds=1000
-//	go test ./internal/sim -run TestRandomizedSim -seed=42 -trace
+//	go test ./internal/sim -run TestRandomizedSim -seed=42 -simtrace
 func TestRandomizedSim(t *testing.T) {
 	seeds := make([]uint64, 0, *flagSeeds)
 	if *flagSeed != 0 {
@@ -54,11 +56,21 @@ func TestRandomizedSim(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for seed := range work {
-				st, err := runRandomized(seed, *flagTicks, trace)
+				dir := ""
+				if *flagDisk > 0 && seed%uint64(*flagDisk) == 0 {
+					var err error
+					if dir, err = os.MkdirTemp("", "raftsim-"); err != nil {
+						panic(err)
+					}
+				}
+				st, err := runRandomized(seed, *flagTicks, trace, dir)
+				if dir != "" {
+					os.RemoveAll(dir)
+				}
 				mu.Lock()
 				stats.add(st)
 				if err != nil {
-					failures = append(failures, fmt.Sprintf("%v\n  replay: go test ./internal/sim -run TestRandomizedSim -seed=%d -trace", err, seed))
+					failures = append(failures, fmt.Sprintf("%v\n  replay: go test ./internal/sim -run TestRandomizedSim -seed=%d -simtrace", err, seed))
 				}
 				mu.Unlock()
 			}
@@ -70,8 +82,8 @@ func TestRandomizedSim(t *testing.T) {
 	close(work)
 	wg.Wait()
 
-	t.Logf("%d seeds: %d ticks, %d leaders elected, %d entries committed, %d crashes, %d partitions",
-		len(seeds), stats.ticks, stats.leaders, stats.committed, stats.crashes, stats.partitions)
+	t.Logf("%d seeds: %d ticks, %d leaders elected, %d entries committed, %d crashes (%d while persisting), %d partitions, %d runs on disk",
+		len(seeds), stats.ticks, stats.leaders, stats.committed, stats.crashes, stats.midReady, stats.partitions, stats.disk)
 	for i, f := range failures {
 		if i == 5 {
 			t.Errorf("... and %d more failing seeds", len(failures)-5)
@@ -82,7 +94,7 @@ func TestRandomizedSim(t *testing.T) {
 }
 
 type runStats struct {
-	ticks, leaders, committed, crashes, partitions int
+	ticks, leaders, committed, crashes, midReady, partitions, disk int
 }
 
 func (s *runStats) add(o runStats) {
@@ -91,6 +103,8 @@ func (s *runStats) add(o runStats) {
 	s.committed += o.committed
 	s.crashes += o.crashes
 	s.partitions += o.partitions
+	s.midReady += o.midReady
+	s.disk += o.disk
 }
 
 func randomNet(rng *rand.Rand) NetConfig {
@@ -111,7 +125,9 @@ func randomNet(rng *rand.Rand) NetConfig {
 	return nc
 }
 
-func runRandomized(seed uint64, ticks int, trace func(string, ...any)) (runStats, error) {
+// runRandomized runs one seed. With diskDir set, every node's state is also
+// written to real on-disk storage and restarts boot from it.
+func runRandomized(seed uint64, ticks int, trace func(string, ...any), diskDir string) (runStats, error) {
 	rng := rand.New(rand.NewPCG(seed, 0xc0ffee))
 	n := []int{3, 3, 5, 5, 5, 7}[rng.IntN(6)]
 	net := randomNet(rng)
@@ -123,9 +139,16 @@ func runRandomized(seed uint64, ticks int, trace func(string, ...any)) (runStats
 		// Small messages force partial appends, which exercise more of the
 		// follower logic than shipping the whole suffix at once.
 		MaxSizePerMsg: []uint64{0, 24, 64, 256}[rng.IntN(4)],
+		// Crashes in the middle of persisting lose unsynced writes.
+		CrashMidReady: []float64{0, 0.0005, 0.002}[rng.IntN(3)],
+		DiskDir:       diskDir,
 		Trace:         trace,
 	})
+	defer c.Close()
 	var st runStats
+	if diskDir != "" {
+		st.disk = 1
+	}
 	randomID := func() raft.NodeID { return raft.NodeID(rng.IntN(n) + 1) }
 	var cmd uint64
 
@@ -186,10 +209,20 @@ func runRandomized(seed uint64, ticks int, trace func(string, ...any)) (runStats
 		case a < 21*chaos:
 			nc := randomNet(rng)
 			c.SetNet(nc)
+		case a < 25*chaos:
+			// A fast reboot brings a node back while the election it just
+			// voted in is still running: it must remember its vote.
+			id := randomID()
+			if c.Up(id) {
+				c.Crash(id)
+				c.Restart(id)
+				st.crashes++
+			}
 		}
 		c.Tick(1)
 	}
 	st.ticks = int(c.Now())
+	st.midReady = c.MidReadyCrashes
 	if err := c.Err(); err != nil {
 		return st, err
 	}
@@ -198,6 +231,7 @@ func runRandomized(seed uint64, ticks int, trace func(string, ...any)) (runStats
 	// leader and commit a new entry promptly...
 	c.Heal()
 	c.SetNet(Reliable)
+	c.SetCrashMidReady(0)
 	for _, id := range c.IDs() {
 		c.Restart(id)
 	}
@@ -259,7 +293,7 @@ func TestDeterminism(t *testing.T) {
 	record := func(seed uint64) []string {
 		var lines []string
 		trace := func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
-		if _, err := runRandomized(seed, 500, trace); err != nil {
+		if _, err := runRandomized(seed, 500, trace, ""); err != nil {
 			t.Fatal(err)
 		}
 		return lines

@@ -461,3 +461,30 @@ func TestLogSliceRespectsMaxSize(t *testing.T) {
 		t.Fatalf("unlimited slice returned %d entries", got)
 	}
 }
+
+// TestVoteIsPersistedWithTheGrant checks that a vote reaches stable storage
+// in the same Ready that carries the vote response, so a node that crashes
+// after voting cannot vote again in the same term.
+func TestVoteIsPersistedWithTheGrant(t *testing.T) {
+	r := newTestRaft(t, 1, peers3, nil, 0)
+	if err := r.Step(Message{From: 2, To: 1, Type: MsgVote, Term: 1}); err != nil {
+		t.Fatal(err)
+	}
+	rd := drain(r)
+	if rd.HardState.Term != 1 || rd.HardState.Vote != 2 {
+		t.Fatalf("Ready hard state %+v, want term 1 vote n2", rd.HardState)
+	}
+	if len(rd.Messages) != 1 || rd.Messages[0].Reject {
+		t.Fatalf("expected the grant in the same Ready, got %v", rd.Messages)
+	}
+
+	// A candidate's vote for itself is persisted with its vote requests.
+	c := newTestRaft(t, 1, peers3, nil, 0)
+	for c.state != StateCandidate {
+		c.Tick()
+	}
+	rd = drain(c)
+	if rd.HardState.Vote != 1 || rd.HardState.Term != 1 || len(rd.Messages) != 2 {
+		t.Fatalf("candidate Ready: hard state %+v, %d messages", rd.HardState, len(rd.Messages))
+	}
+}

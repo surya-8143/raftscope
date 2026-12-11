@@ -1,0 +1,281 @@
+package sim
+
+import (
+	"bytes"
+	"flag"
+	"fmt"
+	"math/rand/v2"
+	"runtime"
+	"sync"
+	"testing"
+
+	"github.com/surya-8143/raftscope/internal/raft"
+)
+
+var (
+	flagSeeds = flag.Int("seeds", 100, "number of seeds TestRandomizedSim runs")
+	flagSeed  = flag.Uint64("seed", 0, "run TestRandomizedSim for this seed only (replay)")
+	flagTrace = flag.Bool("trace", false, "with -seed, log every message and state change")
+	flagTicks = flag.Int("ticks", 3000, "ticks of chaos per TestRandomizedSim seed")
+)
+
+// TestRandomizedSim runs many randomized executions. Each seed picks a
+// cluster size, a network fault model and a schedule of proposals,
+// partitions, one-way link failures, crashes and restarts. The checker
+// verifies safety after every step; at the end the faults are healed and
+// the cluster must commit a new entry on every node (liveness).
+//
+//	go test ./internal/sim -run TestRandomizedSim -seeds=1000
+//	go test ./internal/sim -run TestRandomizedSim -seed=42 -trace
+func TestRandomizedSim(t *testing.T) {
+	seeds := make([]uint64, 0, *flagSeeds)
+	if *flagSeed != 0 {
+		seeds = append(seeds, *flagSeed)
+	} else {
+		for s := 1; s <= *flagSeeds; s++ {
+			seeds = append(seeds, uint64(s))
+		}
+	}
+
+	var trace func(string, ...any)
+	if *flagTrace && len(seeds) == 1 {
+		trace = t.Logf
+	}
+
+	var (
+		mu       sync.Mutex
+		failures []string
+		stats    runStats
+		wg       sync.WaitGroup
+		work     = make(chan uint64)
+	)
+	for range runtime.GOMAXPROCS(0) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for seed := range work {
+				st, err := runRandomized(seed, *flagTicks, trace)
+				mu.Lock()
+				stats.add(st)
+				if err != nil {
+					failures = append(failures, fmt.Sprintf("%v\n  replay: go test ./internal/sim -run TestRandomizedSim -seed=%d -trace", err, seed))
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	for _, s := range seeds {
+		work <- s
+	}
+	close(work)
+	wg.Wait()
+
+	t.Logf("%d seeds: %d ticks, %d leaders elected, %d entries committed, %d crashes, %d partitions",
+		len(seeds), stats.ticks, stats.leaders, stats.committed, stats.crashes, stats.partitions)
+	for i, f := range failures {
+		if i == 5 {
+			t.Errorf("... and %d more failing seeds", len(failures)-5)
+			break
+		}
+		t.Error(f)
+	}
+}
+
+type runStats struct {
+	ticks, leaders, committed, crashes, partitions int
+}
+
+func (s *runStats) add(o runStats) {
+	s.ticks += o.ticks
+	s.leaders += o.leaders
+	s.committed += o.committed
+	s.crashes += o.crashes
+	s.partitions += o.partitions
+}
+
+func randomNet(rng *rand.Rand) NetConfig {
+	nc := NetConfig{
+		MinDelay: rng.IntN(2),
+	}
+	nc.MaxDelay = nc.MinDelay + rng.IntN(6)
+	if rng.IntN(3) > 0 {
+		nc.DropRate = rng.Float64() * 0.2
+		nc.DupRate = rng.Float64() * 0.05
+	}
+	// Long delays deliver messages from deposed leaders and old candidates
+	// long after the fact, which is where subtle term-handling bugs show.
+	if rng.IntN(2) == 0 {
+		nc.LongDelayRate = rng.Float64() * 0.15
+		nc.LongDelayMax = 20 + rng.IntN(150)
+	}
+	return nc
+}
+
+func runRandomized(seed uint64, ticks int, trace func(string, ...any)) (runStats, error) {
+	rng := rand.New(rand.NewPCG(seed, 0xc0ffee))
+	n := []int{3, 3, 5, 5, 5, 7}[rng.IntN(6)]
+	net := randomNet(rng)
+	c := New(Options{
+		N:               n,
+		Seed:            seed,
+		Net:             &net,
+		MaxInflightMsgs: []int{1, 1, 4, 64}[rng.IntN(4)],
+		// Small messages force partial appends, which exercise more of the
+		// follower logic than shipping the whole suffix at once.
+		MaxSizePerMsg: []uint64{0, 24, 64, 256}[rng.IntN(4)],
+		Trace:         trace,
+	})
+	var st runStats
+	randomID := func() raft.NodeID { return raft.NodeID(rng.IntN(n) + 1) }
+	var cmd uint64
+
+	// Fault intensity varies per seed so that some runs are calm and some
+	// are chaotic.
+	chaos := 1 + rng.IntN(4)
+	for i := 0; i < ticks && c.Err() == nil; i++ {
+		// Proposals: every node that thinks it leads gets some.
+		if rng.IntN(3) == 0 {
+			for _, id := range c.IDs() {
+				if s, up := c.Status(id); up && s.State == raft.StateLeader {
+					for range 1 + rng.IntN(3) {
+						cmd++
+						c.Propose(id, Cmd(cmd))
+					}
+				}
+			}
+		}
+		switch a := rng.IntN(1000); {
+		case a < 4*chaos:
+			groups := [][]raft.NodeID{{}, {}}
+			for _, id := range c.IDs() {
+				g := rng.IntN(2)
+				groups[g] = append(groups[g], id)
+			}
+			c.Partition(groups...)
+			st.partitions++
+		case a < 7*chaos:
+			// Cut the current leader (and maybe one follower) off from the
+			// rest: a new leader is elected while the old one keeps going.
+			for _, id := range c.IDs() {
+				if s, up := c.Status(id); up && s.State == raft.StateLeader {
+					minority := []raft.NodeID{id}
+					if other := randomID(); other != id && rng.IntN(2) == 0 {
+						minority = append(minority, other)
+					}
+					c.Partition(minority)
+					st.partitions++
+					break
+				}
+			}
+		case a < 10*chaos:
+			c.Heal()
+		case a < 13*chaos:
+			id := randomID()
+			if c.Up(id) {
+				c.Crash(id)
+				st.crashes++
+			}
+		case a < 17*chaos:
+			c.Restart(randomID())
+		case a < 18*chaos:
+			c.Block(randomID(), randomID())
+		case a < 19*chaos:
+			c.Disconnect(randomID())
+		case a < 20*chaos:
+			c.Connect(randomID())
+		case a < 21*chaos:
+			nc := randomNet(rng)
+			c.SetNet(nc)
+		}
+		c.Tick(1)
+	}
+	st.ticks = int(c.Now())
+	if err := c.Err(); err != nil {
+		return st, err
+	}
+
+	// Liveness: once every fault is repaired, a majority must elect a
+	// leader and commit a new entry promptly...
+	c.Heal()
+	c.SetNet(Reliable)
+	for _, id := range c.IDs() {
+		c.Restart(id)
+	}
+	cmd++
+	final := Cmd(cmd)
+	// A new leader may first have to ship a long uncommitted suffix to a
+	// majority, so the per-attempt budget grows with the longest log.
+	var longest int64
+	for _, id := range c.IDs() {
+		if s, up := c.Status(id); up {
+			longest = max(longest, int64(s.LastIndex))
+		}
+	}
+	index, err := c.OneWithin(final, n/2+1, true, 1000+10*longest, 200+5*longest)
+	if err != nil {
+		return st, fmt.Errorf("seed %d: liveness after healing: %w", seed, err)
+	}
+	// ...and every node must eventually catch up. With tiny messages and
+	// stop-and-wait replication a lagging node needs one round trip per
+	// entry, so the budget scales with the log length.
+	caughtUp := func() bool {
+		for _, id := range c.IDs() {
+			if c.AppliedIndex(id) < index {
+				return false
+			}
+		}
+		return true
+	}
+	if !c.RunUntil(2000+10*int(index), caughtUp) {
+		if err := c.Err(); err != nil {
+			return st, err
+		}
+		return st, fmt.Errorf("seed %d: not every node caught up to index %d after healing", seed, index)
+	}
+	// Every node must hold the same applied log up to that index.
+	for i := uint64(1); i <= index; i++ {
+		var ref raft.Entry
+		for j, id := range c.IDs() {
+			e, ok := c.Applied(id, i)
+			if !ok {
+				return st, fmt.Errorf("seed %d: %v did not apply index %d", seed, id, i)
+			}
+			if j == 0 {
+				ref = e
+			} else if e.Term != ref.Term || !bytes.Equal(e.Data, ref.Data) {
+				return st, fmt.Errorf("seed %d: nodes disagree at applied index %d", seed, i)
+			}
+		}
+	}
+	st.leaders = len(c.Leaders())
+	st.committed = int(c.CommittedIndex())
+	return st, c.Err()
+}
+
+// TestDeterminism checks that a seed fully determines a run: two runs of
+// the same seed produce the same trace, line for line. Without this, a
+// failing seed could not be replayed.
+func TestDeterminism(t *testing.T) {
+	record := func(seed uint64) []string {
+		var lines []string
+		trace := func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+		if _, err := runRandomized(seed, 500, trace); err != nil {
+			t.Fatal(err)
+		}
+		return lines
+	}
+	for _, seed := range []uint64{1, 2, 3} {
+		a, b := record(seed), record(seed)
+		if len(a) == 0 {
+			t.Fatal("empty trace")
+		}
+		if len(a) != len(b) {
+			t.Fatalf("seed %d: traces differ in length: %d vs %d", seed, len(a), len(b))
+		}
+		for i := range a {
+			if a[i] != b[i] {
+				t.Fatalf("seed %d: traces diverge at line %d:\n  %s\n  %s", seed, i, a[i], b[i])
+			}
+		}
+	}
+}

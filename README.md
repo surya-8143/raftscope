@@ -2,7 +2,7 @@
 
 **A replicated key-value database built on Raft consensus, written from scratch in Go, with a live visual chaos lab in the browser.**
 
-> Status: under construction. See [docs/PLAN.md](docs/PLAN.md) for the build plan and phase progress.
+> Status: under construction. Done so far: Phase 0 (setup) and Phase 1 (the pure Raft core with leader election and log replication, plus the deterministic simulator). See [docs/PLAN.md](docs/PLAN.md) for the full plan.
 
 ## What it is
 
@@ -32,6 +32,16 @@ Requirements: Go 1.27+, Node 20.19+.
 ```
 
 On Linux/macOS, use `make build` and `make test`.
+
+## Testing the consensus core
+
+The simulator runs whole clusters in one goroutine on a fake clock. A seed decides every message delay, drop, duplicate, partition and crash, and an invariant checker verifies Raft's safety properties after every step.
+
+```powershell
+go test -race ./internal/raft/... ./internal/sim/...                    # unit and scenario tests
+go test ./internal/sim -run TestRandomizedSim -seeds=1000               # 1000 randomized runs
+go test ./internal/sim -run TestRandomizedSim -seed=42 -trace          # replay one seed with a full trace
+```
 
 ## License
 

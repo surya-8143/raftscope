@@ -1,0 +1,36 @@
+# Go build output
+/bin/
+/dist/
+*.exe
+*.exe~
+*.test
+*.out
+coverage.*
+
+# Runtime data
+/data/
+/recordings/
+*.wal
+*.snap
+
+# Linearizability failure dumps (kept locally for debugging)
+/test/linearizability/failures/
+
+# Web
+web/node_modules/
+web/dist/
+web/.vite/
+*.tsbuildinfo
+
+# Embedded UI build output (copied in at build time)
+/internal/gateway/ui/dist/*
+!/internal/gateway/ui/dist/.gitkeep
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Claude Code local settings
+.claude/settings.local.json

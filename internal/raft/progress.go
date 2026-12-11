@@ -21,6 +21,11 @@ type progress struct {
 	recentActive bool
 	// readSeq is the highest leader ReadSeq the follower has echoed.
 	readSeq uint64
+
+	// pendingSnapshot is the index of the snapshot being sent in snapshot
+	// state, and snapOffset how many of its bytes the follower confirmed.
+	pendingSnapshot uint64
+	snapOffset      uint64
 }
 
 func newProgress(next uint64, maxInflight int) *progress {
@@ -31,6 +36,16 @@ func (pr *progress) becomeProbe() {
 	pr.state = ProgressProbe
 	pr.probeSent = false
 	pr.inflight.reset()
+}
+
+// becomeSnapshot starts sending the snapshot at index from its first byte.
+// probeSent pauses the follower while a chunk is in flight.
+func (pr *progress) becomeSnapshot(index uint64) {
+	pr.state = ProgressSnapshot
+	pr.probeSent = false
+	pr.inflight.reset()
+	pr.pendingSnapshot = index
+	pr.snapOffset = 0
 }
 
 func (pr *progress) becomeReplicate() {
@@ -57,7 +72,7 @@ func (pr *progress) maybeUpdate(n uint64) bool {
 // isPaused reports whether the leader must hold back further appends.
 func (pr *progress) isPaused() bool {
 	switch pr.state {
-	case ProgressProbe:
+	case ProgressProbe, ProgressSnapshot:
 		return pr.probeSent
 	case ProgressReplicate:
 		return pr.inflight.full()

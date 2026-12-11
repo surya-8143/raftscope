@@ -82,8 +82,9 @@ func TestRandomizedSim(t *testing.T) {
 	close(work)
 	wg.Wait()
 
-	t.Logf("%d seeds: %d ticks, %d leaders elected, %d entries committed, %d crashes (%d while persisting), %d partitions, %d runs on disk",
-		len(seeds), stats.ticks, stats.leaders, stats.committed, stats.crashes, stats.midReady, stats.partitions, stats.disk)
+	t.Logf("%d seeds: %d ticks, %d leaders elected, %d entries committed, %d crashes (%d while persisting), %d partitions, %d snapshots taken, %d installed (%d interrupted by a crash), %d runs on disk",
+		len(seeds), stats.ticks, stats.leaders, stats.committed, stats.crashes, stats.midReady, stats.partitions,
+		stats.snapshots, stats.installs, stats.installCrashes, stats.disk)
 	for i, f := range failures {
 		if i == 5 {
 			t.Errorf("... and %d more failing seeds", len(failures)-5)
@@ -95,6 +96,7 @@ func TestRandomizedSim(t *testing.T) {
 
 type runStats struct {
 	ticks, leaders, committed, crashes, midReady, partitions, disk int
+	snapshots, installs, installCrashes                            int
 }
 
 func (s *runStats) add(o runStats) {
@@ -105,6 +107,9 @@ func (s *runStats) add(o runStats) {
 	s.partitions += o.partitions
 	s.midReady += o.midReady
 	s.disk += o.disk
+	s.snapshots += o.snapshots
+	s.installs += o.installs
+	s.installCrashes += o.installCrashes
 }
 
 func randomNet(rng *rand.Rand) NetConfig {
@@ -131,7 +136,7 @@ func runRandomized(seed uint64, ticks int, trace func(string, ...any), diskDir s
 	rng := rand.New(rand.NewPCG(seed, 0xc0ffee))
 	n := []int{3, 3, 5, 5, 5, 7}[rng.IntN(6)]
 	net := randomNet(rng)
-	c := New(Options{
+	opts := Options{
 		N:               n,
 		Seed:            seed,
 		Net:             &net,
@@ -143,7 +148,17 @@ func runRandomized(seed uint64, ticks int, trace func(string, ...any), diskDir s
 		CrashMidReady: []float64{0, 0.0005, 0.002}[rng.IntN(3)],
 		DiskDir:       diskDir,
 		Trace:         trace,
-	})
+	}
+	// Most seeds compact their logs, some very often, so that lagging and
+	// restarted nodes have to catch up through (chunked) snapshots.
+	if every := []int{0, 5, 20, 100}[rng.IntN(4)]; every > 0 {
+		opts.SnapshotEvery = every
+		opts.SnapshotChunkSize = []uint64{256, 4 << 10, 0}[rng.IntN(3)]
+		if opts.CrashMidReady > 0 {
+			opts.CrashMidSnapshot = []float64{0.05, 0.2}[rng.IntN(2)]
+		}
+	}
+	c := New(opts)
 	defer c.Close()
 	var st runStats
 	if diskDir != "" {
@@ -283,6 +298,7 @@ func runRandomized(seed uint64, ticks int, trace func(string, ...any), diskDir s
 	}
 	st.leaders = len(c.Leaders())
 	st.committed = int(c.CommittedIndex())
+	st.snapshots, st.installs, st.installCrashes = c.SnapshotsTaken, c.SnapshotsInstalled, c.MidReadySnapshotCrashes
 	return st, c.Err()
 }
 

@@ -30,7 +30,7 @@ func open(t *testing.T, dir string, opts Options) (*Storage, State) {
 
 func save(t *testing.T, s *Storage, hs raft.HardState, ents ...raft.Entry) {
 	t.Helper()
-	if err := s.Save(hs, ents); err != nil {
+	if err := s.Save(hs, nil, ents); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -104,8 +104,8 @@ func (k *checker) onLeader(n *simNode) {
 	k.leaderOf[term] = n.id
 	for i, rec := range k.committed {
 		index := uint64(i + 1)
-		if rec.commitTerm >= term {
-			continue
+		if rec.commitTerm >= term || n.storage.compacted(index) && index < n.storage.snapIndex() {
+			continue // entries inside a snapshot are checked when it is restored
 		}
 		if got := n.storage.term(index); got != rec.term {
 			k.fail("leader completeness violated: leader %v of term %d has term %d at index %d, committed term %d (by %v)",
@@ -117,6 +117,15 @@ func (k *checker) onLeader(n *simNode) {
 
 func (k *checker) onCommit(n *simNode, commit uint64) {
 	for i := n.lastCommit + 1; i <= commit; i++ {
+		if n.storage.compacted(i) {
+			// Committed through a snapshot: its contents are checked
+			// against this list in onRestore.
+			if i > uint64(len(k.committed)) {
+				k.fail("%v committed index %d through a snapshot past the global commit frontier %d", n.id, i, len(k.committed))
+				return
+			}
+			continue
+		}
 		e, ok := n.storage.entry(i)
 		if !ok {
 			k.fail("%v: committed index %d is not on storage (last %d)", n.id, i, n.storage.lastIndex())
@@ -139,6 +148,30 @@ func (k *checker) onCommit(n *simNode, commit uint64) {
 		}
 	}
 	n.lastCommit = commit
+}
+
+// onRestore checks a state machine restored from a snapshot: every entry it
+// covers must be exactly what was committed at that index.
+func (k *checker) onRestore(n *simNode, meta raft.SnapshotMeta, ents []raft.Entry) {
+	if uint64(len(ents)) != meta.Index {
+		k.fail("%v: snapshot at %d holds %d entries", n.id, meta.Index, len(ents))
+		return
+	}
+	if meta.Index > uint64(len(k.committed)) {
+		k.fail("%v: snapshot at %d is past the global commit frontier %d", n.id, meta.Index, len(k.committed))
+		return
+	}
+	if meta.Index > 0 && ents[meta.Index-1].Term != meta.Term {
+		k.fail("%v: snapshot at %d claims term %d, its last entry has term %d", n.id, meta.Index, meta.Term, ents[meta.Index-1].Term)
+		return
+	}
+	for i, e := range ents {
+		if rec := k.committed[i]; rec.term != e.Term || rec.hash != entryHash(e) {
+			k.fail("state machine safety violated: %v restored a snapshot with term %d at index %d, committed was term %d",
+				n.id, e.Term, i+1, rec.term)
+			return
+		}
+	}
 }
 
 // onApply checks State Machine Safety.

@@ -1,6 +1,7 @@
 package raft
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 )
@@ -28,11 +29,18 @@ func (r *Raft) bcastHeartbeat() {
 // returns whether a message was sent.
 func (r *Raft) maybeSendAppend(to NodeID, sendIfEmpty bool) bool {
 	pr := r.prs[to]
+	if pr.state == ProgressSnapshot {
+		return r.sendSnapshot(to)
+	}
 	if pr.isPaused() {
 		return false
 	}
 	prevIndex := pr.next - 1
 	prevTerm, err := r.log.term(prevIndex)
+	if errors.Is(err, ErrCompacted) {
+		// The follower needs entries we no longer have.
+		return r.sendSnapshot(to)
+	}
 	if err != nil {
 		panic(fmt.Sprintf("raft: %v has no term for %v's prevIndex %d: %v", r.id, to, prevIndex, err))
 	}
@@ -68,13 +76,19 @@ func (r *Raft) maybeSendAppend(to NodeID, sendIfEmpty bool) bool {
 // it, which moves the follower back to probing.
 func (r *Raft) sendHeartbeat(to NodeID) {
 	pr := r.prs[to]
-	if pr.state == ProgressProbe {
+	if pr.state == ProgressProbe || pr.state == ProgressSnapshot {
+		// Resend the probe, or the current snapshot chunk, in case it or
+		// its acknowledgement was lost.
 		pr.probeSent = false
 		r.maybeSendAppend(to, true)
 		return
 	}
 	prevIndex := pr.next - 1
 	prevTerm, err := r.log.term(prevIndex)
+	if errors.Is(err, ErrCompacted) {
+		r.sendSnapshot(to)
+		return
+	}
 	if err != nil {
 		panic(fmt.Sprintf("raft: %v has no term for %v's heartbeat index %d: %v", r.id, to, prevIndex, err))
 	}
@@ -130,6 +144,20 @@ func (r *Raft) handleAppendResp(m Message) {
 	pr.recentActive = true
 	if m.ReadSeq > pr.readSeq {
 		pr.readSeq = m.ReadSeq
+	}
+
+	if pr.state == ProgressSnapshot {
+		// While a snapshot is in flight only its installation (or proof
+		// that the follower already has everything it covers) matters.
+		if m.Reject || m.Index < pr.pendingSnapshot {
+			return
+		}
+		pr.maybeUpdate(m.Index)
+		pr.becomeProbe()
+		pr.next = pr.match + 1
+		r.maybeCommit()
+		r.maybeSendAppend(m.From, true)
+		return
 	}
 
 	if m.Reject {

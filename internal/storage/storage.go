@@ -24,7 +24,9 @@ type Options struct {
 // State is what a node recovers on startup.
 type State struct {
 	HardState raft.HardState
-	// Entries is the log, starting at index 1.
+	// Snapshot is the latest snapshot, or nil.
+	Snapshot *raft.Snapshot
+	// Entries is the log after the snapshot (from index 1 without one).
 	Entries []raft.Entry
 }
 
@@ -33,7 +35,8 @@ type State struct {
 // Layout of the data directory:
 //
 //	hardstate        term and vote, replaced atomically
-//	wal/<seq>.wal    log entries and the commit index
+//	wal/<seq>.wal    log entries, the commit index and snapshot markers
+//	snap/<index>.snap  the latest snapshot
 type Storage struct {
 	dir    string
 	noSync bool
@@ -54,8 +57,10 @@ func Open(dir string, opts Options) (*Storage, State, error) {
 		return nil, State{}, err
 	}
 	var (
-		st     State
-		commit uint64
+		st                  State
+		commit              uint64
+		snapIndex, snapTerm uint64
+		hasSnap             bool
 	)
 	replay := func(t recordType, p []byte) error {
 		switch t {
@@ -64,12 +69,26 @@ func Open(dir string, opts Options) (*Storage, State, error) {
 			if err != nil {
 				return err
 			}
-			last := uint64(len(st.Entries))
-			if e.Index == 0 || e.Index > last+1 {
-				return fmt.Errorf("%w: entry %d follows last index %d", ErrCorrupt, e.Index, last)
+			last := snapIndex + uint64(len(st.Entries))
+			if e.Index <= snapIndex || e.Index > last+1 {
+				return fmt.Errorf("%w: entry %d outside (%d, %d]", ErrCorrupt, e.Index, snapIndex, last+1)
 			}
 			// A rewritten index replaces the suffix from that point on.
-			st.Entries = append(st.Entries[:e.Index-1], e)
+			st.Entries = append(st.Entries[:e.Index-snapIndex-1], e)
+		case recSnapshot:
+			if len(p) != 16 {
+				return fmt.Errorf("%w: snapshot record of %d bytes", ErrCorrupt, len(p))
+			}
+			idx, term := binary.LittleEndian.Uint64(p[0:8]), binary.LittleEndian.Uint64(p[8:16])
+			if idx < snapIndex {
+				return fmt.Errorf("%w: snapshot %d after snapshot %d", ErrCorrupt, idx, snapIndex)
+			}
+			// The marker resets the log: SaveSnapshot writes every entry
+			// kept after the snapshot right behind it, and a snapshot from
+			// the leader replaces the whole log, as it does in the core.
+			st.Entries = nil
+			snapIndex, snapTerm, hasSnap = idx, term, true
+			commit = max(commit, idx)
 		case recCommit:
 			if len(p) != 8 {
 				return fmt.Errorf("%w: commit record of %d bytes", ErrCorrupt, len(p))
@@ -90,32 +109,58 @@ func Open(dir string, opts Options) (*Storage, State, error) {
 		return nil, State{}, err
 	}
 
-	last := uint64(len(st.Entries))
-	if commit > last {
+	fail := func(err error) (*Storage, State, error) {
 		w.close()
-		return nil, State{}, fmt.Errorf("%w: commit %d beyond last index %d", ErrCorrupt, commit, last)
+		return nil, State{}, err
+	}
+	last, lastTerm := snapIndex, snapTerm
+	if n := len(st.Entries); n > 0 {
+		last, lastTerm = st.Entries[n-1].Index, st.Entries[n-1].Term
+	}
+	if commit > last {
+		return fail(fmt.Errorf("%w: commit %d beyond last index %d", ErrCorrupt, commit, last))
 	}
 	// The hard state is always written before the entries of a new term,
 	// so a log term above the stored term means the files are damaged.
-	if last > 0 && st.Entries[last-1].Term > term {
-		w.close()
-		return nil, State{}, fmt.Errorf("%w: last entry term %d above stored term %d", ErrCorrupt, st.Entries[last-1].Term, term)
+	if lastTerm > term {
+		return fail(fmt.Errorf("%w: last entry term %d above stored term %d", ErrCorrupt, lastTerm, term))
+	}
+	keep := uint64(0) // without a marker, any snapshot file is a leftover
+	if hasSnap {
+		snap, err := readSnapshotFile(filepath.Join(dir, snapDir), snapIndex, snapTerm)
+		if err != nil {
+			return fail(err)
+		}
+		st.Snapshot = &snap
+		keep = snapIndex
+	}
+	// A crash between writing a snapshot file and its WAL marker, or
+	// before old files were deleted, leaves files nothing refers to.
+	if err := removeSnapshotsExcept(filepath.Join(dir, snapDir), keep); err != nil {
+		return fail(err)
 	}
 	st.HardState = raft.HardState{Term: term, Vote: vote, Commit: commit}
 	s := &Storage{dir: dir, noSync: opts.NoSync, wal: w, term: term, vote: vote, commit: commit}
 	return s, st, nil
 }
 
-// Save makes a Ready's HardState and Entries durable. It must return before
-// the Ready's messages are sent. The term and vote are written first, so a
+// Save makes a Ready's HardState, Snapshot (received from the leader, or
+// nil) and Entries durable, in that order. It must return before the
+// Ready's messages are sent. The term and vote are written first, so a
 // crash part-way can never leave entries from a term the node does not know
 // it reached.
-func (s *Storage) Save(hs raft.HardState, ents []raft.Entry) error {
+func (s *Storage) Save(hs raft.HardState, snap *raft.Snapshot, ents []raft.Entry) error {
 	if !hs.IsEmpty() && (hs.Term != s.term || hs.Vote != s.vote) {
 		if err := writeHardState(s.dir, hs.Term, hs.Vote, s.noSync); err != nil {
 			return fmt.Errorf("storage: write hard state: %w", err)
 		}
 		s.term, s.vote = hs.Term, hs.Vote
+	}
+	if snap != nil {
+		// A snapshot from the leader replaces the whole log.
+		if err := s.SaveSnapshot(*snap, nil); err != nil {
+			return err
+		}
 	}
 	dirty := false
 	for _, e := range ents {
@@ -137,6 +182,53 @@ func (s *Storage) Save(hs raft.HardState, ents []raft.Entry) error {
 		return nil
 	}
 	return s.wal.sync()
+}
+
+// SaveSnapshot makes snap durable and compacts the log up to it. suffix
+// must hold every entry the node keeps after the snapshot (the core's log
+// after snap.Meta.Index); they are rewritten into a fresh WAL segment that
+// starts with the snapshot marker, after which older segments and
+// snapshot files are deleted.
+//
+// Crash safety: until the marker is durable, recovery ignores the new
+// snapshot file and replays the old segments; after it, the marker resets
+// the log, so whatever old segments are left over do not matter.
+func (s *Storage) SaveSnapshot(snap raft.Snapshot, suffix []raft.Entry) error {
+	m := snap.Meta
+	if len(suffix) > 0 && suffix[0].Index != m.Index+1 {
+		return fmt.Errorf("storage: suffix starts at %d, snapshot is at %d", suffix[0].Index, m.Index)
+	}
+	snapPath := filepath.Join(s.dir, snapDir)
+	if err := writeSnapshotFile(snapPath, snap, s.noSync); err != nil {
+		return fmt.Errorf("storage: write snapshot: %w", err)
+	}
+	seq, err := s.wal.rotate()
+	if err != nil {
+		return err
+	}
+	s.buf = binary.LittleEndian.AppendUint64(s.buf[:0], m.Index)
+	s.buf = binary.LittleEndian.AppendUint64(s.buf, m.Term)
+	if err := s.wal.append(recSnapshot, s.buf); err != nil {
+		return err
+	}
+	for _, e := range suffix {
+		s.buf = encodeEntry(s.buf[:0], e)
+		if err := s.wal.append(recEntry, s.buf); err != nil {
+			return err
+		}
+	}
+	s.commit = max(s.commit, m.Index)
+	s.buf = binary.LittleEndian.AppendUint64(s.buf[:0], s.commit)
+	if err := s.wal.append(recCommit, s.buf); err != nil {
+		return err
+	}
+	if err := s.wal.sync(); err != nil {
+		return err
+	}
+	if err := s.wal.removeBefore(seq); err != nil {
+		return err
+	}
+	return removeSnapshotsExcept(snapPath, m.Index)
 }
 
 // Segments returns the number of WAL segment files.

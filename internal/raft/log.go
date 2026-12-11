@@ -212,6 +212,29 @@ func (l *raftLog) appliedTo(i uint64) {
 	l.applied = i
 }
 
+// compact discards every entry up to and including index, which becomes the
+// new snapshot point. index must be applied.
+func (l *raftLog) compact(index uint64) {
+	if index <= l.snapIndex || index > l.applied {
+		panic(fmt.Sprintf("raft: compact to %d outside (%d, %d]", index, l.snapIndex, l.applied))
+	}
+	t, _ := l.term(index)
+	// Copy the suffix so the compacted prefix can be garbage collected.
+	l.entries = append([]Entry(nil), l.entries[index-l.snapIndex:]...)
+	l.snapIndex, l.snapTerm = index, t
+}
+
+// restore replaces the whole log with a snapshot received from the leader.
+// The snapshot counts as committed, applied and persisted: the Ready that
+// hands it out must be persisted and restored before anything else.
+func (l *raftLog) restore(meta SnapshotMeta) {
+	l.snapIndex, l.snapTerm = meta.Index, meta.Term
+	l.entries = nil
+	l.committed = meta.Index
+	l.applied = meta.Index
+	l.stable = meta.Index
+}
+
 // lastIndexOfTerm returns the last index <= maxIndex whose entry has term t.
 func (l *raftLog) lastIndexOfTerm(t, maxIndex uint64) (uint64, bool) {
 	i := min(maxIndex, l.lastIndex())

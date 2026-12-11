@@ -91,6 +91,22 @@ type HardState struct {
 // IsEmpty reports whether hs is the zero value.
 func (hs HardState) IsEmpty() bool { return hs == HardState{} }
 
+// SnapshotMeta describes a snapshot: the state machine state after applying
+// every entry up to and including Index, whose term is Term.
+type SnapshotMeta struct {
+	Index uint64
+	Term  uint64
+	// Voters is the cluster configuration as of Index.
+	Voters []NodeID
+}
+
+// Snapshot is a state machine snapshot with its metadata. Data is opaque to
+// the core.
+type Snapshot struct {
+	Meta SnapshotMeta
+	Data []byte
+}
+
 // SoftState is volatile state that is useful to observe but never persisted.
 type SoftState struct {
 	Lead  NodeID
@@ -118,9 +134,13 @@ const (
 	// rejected prevLogIndex and ConflictIndex/ConflictTerm carry the hint
 	// used for fast backtracking.
 	MsgAppResp
-	// MsgSnap is one chunk of InstallSnapshot.
+	// MsgSnap is one chunk of InstallSnapshot (Figure 13). SnapMeta
+	// identifies the snapshot, Offset is where Chunk starts in its data and
+	// Done marks the last chunk.
 	MsgSnap
-	// MsgSnapResp answers MsgSnap.
+	// MsgSnapResp acknowledges a chunk: Index is the snapshot index and
+	// Offset the number of bytes the follower now holds. Once the follower
+	// installs the snapshot it answers with an MsgAppResp instead.
 	MsgSnapResp
 	// MsgTimeoutNow tells the receiver to start an election immediately
 	// (leadership transfer, thesis §3.10).
@@ -171,12 +191,26 @@ type Message struct {
 	// ReadSeq is stamped by the leader on every MsgApp and echoed in the
 	// matching MsgAppResp; ReadIndex uses it to confirm leadership.
 	ReadSeq uint64
+
+	// InstallSnapshot fields (MsgSnap, MsgSnapResp).
+	SnapMeta *SnapshotMeta
+	Offset   uint64
+	Chunk    []byte
+	Done     bool
 }
 
 // IsHeartbeat reports whether m is an empty AppendEntries.
 func (m Message) IsHeartbeat() bool { return m.Type == MsgApp && len(m.Entries) == 0 }
 
 func (m Message) String() string {
+	if m.Type == MsgSnap || m.Type == MsgSnapResp {
+		idx := m.Index
+		if m.SnapMeta != nil {
+			idx = m.SnapMeta.Index
+		}
+		return fmt.Sprintf("%s %v->%v t%d snap=%d off=%d len=%d done=%v",
+			m.Type, m.From, m.To, m.Term, idx, m.Offset, len(m.Chunk), m.Done)
+	}
 	return fmt.Sprintf("%s %v->%v t%d idx=%d lt=%d n=%d c=%d rej=%v",
 		m.Type, m.From, m.To, m.Term, m.Index, m.LogTerm, len(m.Entries), m.Commit, m.Reject)
 }
@@ -188,6 +222,10 @@ type Ready struct {
 	SoftState *SoftState
 	// HardState is set (non-empty) when it changed and must be persisted.
 	HardState HardState
+	// Snapshot, if set, was received from the leader. It must be persisted
+	// before Entries (which follow it) and restored into the state machine
+	// before CommittedEntries are applied. It replaces the whole log.
+	Snapshot *Snapshot
 	// Entries must be appended to stable storage. Entries[0].Index may be
 	// at or below the last stored index; stored entries from that index on
 	// are replaced (a follower truncating a conflicting suffix).
@@ -201,7 +239,9 @@ type Ready struct {
 }
 
 // MustSync reports whether rd requires an fsync before sending messages.
-func (rd Ready) MustSync() bool { return !rd.HardState.IsEmpty() || len(rd.Entries) > 0 }
+func (rd Ready) MustSync() bool {
+	return !rd.HardState.IsEmpty() || len(rd.Entries) > 0 || rd.Snapshot != nil
+}
 
 // EventType classifies an Event.
 type EventType uint8
@@ -218,9 +258,15 @@ const (
 	EventCommit
 	// EventLogTruncate: a conflicting suffix starting at Index was removed.
 	EventLogTruncate
+	// EventSnapshotTaken: the log was compacted up to Index.
+	EventSnapshotTaken
+	// EventSnapshotInstalled: a snapshot at Index from leader Peer replaced
+	// the log.
+	EventSnapshotInstalled
 )
 
-var eventNames = [...]string{"StateChange", "ElectionStart", "VoteGranted", "Commit", "LogTruncate"}
+var eventNames = [...]string{"StateChange", "ElectionStart", "VoteGranted", "Commit", "LogTruncate",
+	"SnapshotTaken", "SnapshotInstalled"}
 
 func (t EventType) String() string {
 	if int(t) < len(eventNames) {
@@ -250,11 +296,17 @@ const (
 	// ProgressReplicate: the follower is caught up to Match; the leader
 	// streams entries optimistically, bounded by the inflight window.
 	ProgressReplicate
+	// ProgressSnapshot: the follower needs entries the leader has compacted
+	// away; the leader is sending it a snapshot, one chunk at a time.
+	ProgressSnapshot
 )
 
 func (s ProgressState) String() string {
-	if s == ProgressReplicate {
+	switch s {
+	case ProgressReplicate:
 		return "replicate"
+	case ProgressSnapshot:
+		return "snapshot"
 	}
 	return "probe"
 }
@@ -266,6 +318,10 @@ type PeerStatus struct {
 	Next     uint64
 	State    ProgressState
 	Inflight int
+	// PendingSnapshot and SnapshotSent describe a snapshot transfer in
+	// progress (State == ProgressSnapshot).
+	PendingSnapshot uint64
+	SnapshotSent    uint64
 }
 
 // Status is a read-only snapshot of a node, for tests and dashboards.

@@ -16,6 +16,9 @@ const (
 	// DefaultMaxInflightMsgs is the number of AppendEntries the leader may
 	// have outstanding per follower. 1 means stop-and-wait.
 	DefaultMaxInflightMsgs = 1
+	// DefaultSnapshotChunkSize is the payload size of one InstallSnapshot
+	// message.
+	DefaultSnapshotChunkSize = 64 << 10
 )
 
 // ErrEmptyProposal is returned for a proposal without data; an empty normal
@@ -35,15 +38,20 @@ type Config struct {
 	// HeartbeatTick is the leader's heartbeat interval.
 	HeartbeatTick int
 
-	// HardState and Entries restore persisted state after a restart.
-	// Entries must be contiguous and start at index 1.
+	// HardState, Snapshot and Entries restore persisted state after a
+	// restart. Entries must be contiguous and start right after the
+	// snapshot (at index 1 without one). The driver restores the state
+	// machine from Snapshot itself.
 	HardState HardState
+	Snapshot  *Snapshot
 	Entries   []Entry
 
 	// MaxSizePerMsg caps the payload bytes of one AppendEntries.
 	MaxSizePerMsg uint64
 	// MaxInflightMsgs caps unacknowledged AppendEntries per follower.
 	MaxInflightMsgs int
+	// SnapshotChunkSize is the payload size of one InstallSnapshot chunk.
+	SnapshotChunkSize uint64
 
 	// Rand drives election timeout randomization. Simulations pass a seeded
 	// source; if nil a source derived from ID is used.
@@ -77,9 +85,18 @@ type Raft struct {
 	heartbeatTimeout          int
 	randomizedElectionTimeout int
 
+	// snapshot is the latest snapshot, sent to followers that need
+	// compacted entries. pendingInstall is a snapshot received from the
+	// leader that the next Ready hands to the driver. snapRecv collects
+	// the chunks of a snapshot being received.
+	snapshot       *Snapshot
+	pendingInstall *Snapshot
+	snapRecv       *Snapshot
+
 	rng           *rand.Rand
 	maxMsgSize    uint64
 	maxInflight   int
+	chunkSize     uint64
 	emitEvents    bool
 	readSeq       uint64
 	prevHard      HardState
@@ -117,11 +134,18 @@ func New(cfg Config) (*Raft, error) {
 	if cfg.MaxInflightMsgs == 0 {
 		cfg.MaxInflightMsgs = DefaultMaxInflightMsgs
 	}
+	if cfg.SnapshotChunkSize == 0 {
+		cfg.SnapshotChunkSize = DefaultSnapshotChunkSize
+	}
 	if cfg.Rand == nil {
 		cfg.Rand = rand.New(rand.NewPCG(uint64(cfg.ID), 0x5eed))
 	}
 
-	lg, err := newLog(0, 0, cfg.Entries, cfg.HardState.Commit)
+	var snapIndex, snapTerm uint64
+	if cfg.Snapshot != nil {
+		snapIndex, snapTerm = cfg.Snapshot.Meta.Index, cfg.Snapshot.Meta.Term
+	}
+	lg, err := newLog(snapIndex, snapTerm, cfg.Entries, cfg.HardState.Commit)
 	if err != nil {
 		return nil, err
 	}
@@ -137,7 +161,9 @@ func New(cfg Config) (*Raft, error) {
 		rng:              cfg.Rand,
 		maxMsgSize:       cfg.MaxSizePerMsg,
 		maxInflight:      cfg.MaxInflightMsgs,
+		chunkSize:        cfg.SnapshotChunkSize,
 		emitEvents:       !cfg.DisableEvents,
+		snapshot:         cfg.Snapshot,
 	}
 	if lt := lg.lastTerm(); lt > r.term {
 		return nil, fmt.Errorf("raft: last log term %d above hard state term %d", lt, r.term)
@@ -214,22 +240,26 @@ func (r *Raft) Step(m Message) error {
 
 func (r *Raft) stepFollower(m Message) {
 	switch m.Type {
-	case MsgApp:
+	case MsgApp, MsgSnap:
 		r.electionElapsed = 0
 		if r.lead != m.From {
 			r.lead = m.From
 			r.noteState()
 		}
-		r.handleAppend(m)
+		if m.Type == MsgApp {
+			r.handleAppend(m)
+		} else {
+			r.handleSnapshot(m)
+		}
 	}
 }
 
 func (r *Raft) stepCandidate(m Message) {
 	switch m.Type {
-	case MsgApp:
+	case MsgApp, MsgSnap:
 		// Another server won this term (Figure 2, "Candidates").
 		r.becomeFollower(m.Term, m.From)
-		r.handleAppend(m)
+		r.stepFollower(m)
 	case MsgVoteResp:
 		if r.state == StateCandidate {
 			r.handleVoteResp(m)
@@ -245,6 +275,8 @@ func (r *Raft) stepLeader(m Message) {
 	switch m.Type {
 	case MsgAppResp:
 		r.handleAppendResp(m)
+	case MsgSnapResp:
+		r.handleSnapshotResp(m)
 	}
 }
 
@@ -269,6 +301,7 @@ func (r *Raft) HasReady() bool {
 		r.hardState() != r.prevHard ||
 		r.log.hasUnstable() ||
 		r.log.hasNextCommitted() ||
+		r.pendingInstall != nil ||
 		len(r.msgs) > 0 ||
 		len(r.events) > 0
 }
@@ -281,7 +314,9 @@ func (r *Raft) Ready() Ready {
 		CommittedEntries: r.log.nextCommitted(),
 		Messages:         r.msgs,
 		Events:           r.events,
+		Snapshot:         r.pendingInstall,
 	}
+	r.pendingInstall = nil
 	if ss := r.softState(); ss != r.prevSoft {
 		rd.SoftState = &ss
 		r.prevSoft = ss
@@ -326,9 +361,11 @@ func (r *Raft) Status() Status {
 	if r.state == StateLeader {
 		for _, id := range r.voters {
 			pr := r.prs[id]
-			s.Progress = append(s.Progress, PeerStatus{
-				ID: id, Match: pr.match, Next: pr.next, State: pr.state, Inflight: pr.inflight.count,
-			})
+			ps := PeerStatus{ID: id, Match: pr.match, Next: pr.next, State: pr.state, Inflight: pr.inflight.count}
+			if pr.state == ProgressSnapshot {
+				ps.PendingSnapshot, ps.SnapshotSent = pr.pendingSnapshot, pr.snapOffset
+			}
+			s.Progress = append(s.Progress, ps)
 		}
 	}
 	return s
@@ -347,6 +384,9 @@ func (r *Raft) Entries(lo, hi uint64) ([]Entry, error) {
 	}
 	return r.log.slice(lo, hi, 0), nil
 }
+
+// LastIndex returns the index of the last log entry.
+func (r *Raft) LastIndex() uint64 { return r.log.lastIndex() }
 
 // Voters returns the current voter IDs in ascending order.
 func (r *Raft) Voters() []NodeID { return slices.Clone(r.voters) }

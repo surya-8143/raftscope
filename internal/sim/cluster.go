@@ -39,11 +39,21 @@ type Options struct {
 	// is replaced atomically or not at all, and any prefix of the unsynced
 	// WAL records survives; nothing from that Ready is sent or applied.
 	CrashMidReady float64
+	// CrashMidSnapshot is the probability of crashing the same way while
+	// persisting a Ready that carries a snapshot received from the leader,
+	// a rare Ready that CrashMidReady alone would seldom hit.
+	CrashMidSnapshot float64
 	// DiskDir, if set, mirrors every node's persisted state onto real
 	// on-disk storage (internal/storage) under DiskDir/<node>. On every
 	// restart the node boots from what the disk recovers, and the run
 	// fails if that differs from what the model says was made durable.
 	DiskDir string
+
+	// SnapshotEvery makes each node compact its log once this many applied
+	// entries are not yet covered by a snapshot (0: never).
+	SnapshotEvery int
+	// SnapshotChunkSize is the InstallSnapshot chunk size.
+	SnapshotChunkSize uint64
 
 	// Trace, if set, receives a line for every delivered message and
 	// every state change. Useful when replaying a failing seed.
@@ -81,8 +91,13 @@ type Cluster struct {
 
 	sent    map[raft.MessageType]int
 	dropped int
-	// MidReadyCrashes counts crashes injected while persisting.
-	MidReadyCrashes int
+	// MidReadyCrashes counts crashes injected while persisting, and
+	// MidReadySnapshotCrashes those that hit a Ready carrying a snapshot
+	// received from the leader.
+	MidReadyCrashes, MidReadySnapshotCrashes int
+	// SnapshotsTaken and SnapshotsInstalled count compactions and
+	// snapshots installed from a leader.
+	SnapshotsTaken, SnapshotsInstalled int
 
 	check *checker
 	err   error
@@ -129,7 +144,7 @@ func (c *Cluster) node(id raft.NodeID) *simNode { return c.nodes[id-1] }
 
 // start boots a node from its stable storage.
 func (c *Cluster) start(n *simNode) {
-	hs, ents := n.storage.hs, n.storage.ents
+	hs, snap, ents := n.storage.hs, n.storage.snap, n.storage.ents
 	if c.opts.DiskDir != "" {
 		if n.disk != nil {
 			n.disk.Close()
@@ -141,23 +156,25 @@ func (c *Cluster) start(n *simNode) {
 			return
 		}
 		n.disk = d
-		if st.HardState != hs || !slices.EqualFunc(st.Entries, ents, sameEntry) {
-			c.fail(fmt.Errorf("%v: disk recovered %+v with %d entries, model has %+v with %d entries",
-				n.id, st.HardState, len(st.Entries), hs, len(ents)))
+		if st.HardState != hs || !sameSnapshot(st.Snapshot, snap) || !slices.EqualFunc(st.Entries, ents, sameEntry) {
+			c.fail(fmt.Errorf("%v: disk recovered %+v, snapshot %v, %d entries; model has %+v, snapshot %v, %d entries",
+				n.id, st.HardState, snapIndexOf(st.Snapshot), len(st.Entries), hs, snapIndexOf(snap), len(ents)))
 			return
 		}
-		hs, ents = st.HardState, st.Entries
+		hs, snap, ents = st.HardState, st.Snapshot, st.Entries
 	}
 	r, err := raft.New(raft.Config{
-		ID:              n.id,
-		Peers:           c.peers(),
-		ElectionTick:    c.opts.ElectionTick,
-		HeartbeatTick:   c.opts.HeartbeatTick,
-		MaxInflightMsgs: c.opts.MaxInflightMsgs,
-		MaxSizePerMsg:   c.opts.MaxSizePerMsg,
-		HardState:       hs,
-		Entries:         ents,
-		Rand:            rand.New(rand.NewPCG(c.rng.Uint64(), uint64(n.id))),
+		ID:                n.id,
+		Peers:             c.peers(),
+		ElectionTick:      c.opts.ElectionTick,
+		HeartbeatTick:     c.opts.HeartbeatTick,
+		MaxInflightMsgs:   c.opts.MaxInflightMsgs,
+		MaxSizePerMsg:     c.opts.MaxSizePerMsg,
+		SnapshotChunkSize: c.opts.SnapshotChunkSize,
+		HardState:         hs,
+		Snapshot:          snap,
+		Entries:           ents,
+		Rand:              rand.New(rand.NewPCG(c.rng.Uint64(), uint64(n.id))),
 	})
 	if err != nil {
 		c.fail(fmt.Errorf("restart %v: %w", n.id, err))
@@ -167,7 +184,12 @@ func (c *Cluster) start(n *simNode) {
 	n.state = raft.StateFollower
 	n.term = hs.Term
 	n.lastCommit = hs.Commit
-	n.applied = n.applied[:0]
+	n.applied = nil
+	if snap != nil {
+		// The state machine comes back from the snapshot; the core then
+		// re-applies the committed entries after it.
+		c.restoreStateMachine(n, *snap)
+	}
 	c.handleReady(n)
 }
 
@@ -245,14 +267,14 @@ func (c *Cluster) RunUntil(maxTicks int, cond func() bool) bool {
 func (c *Cluster) handleReady(n *simNode) {
 	for c.err == nil && n.raft != nil && n.raft.HasReady() {
 		rd := n.raft.Ready()
-		if rd.MustSync() && c.chance(c.opts.CrashMidReady) {
+		if rd.MustSync() && (c.chance(c.opts.CrashMidReady) || rd.Snapshot != nil && c.chance(c.opts.CrashMidSnapshot)) {
 			c.crashMidReady(n, rd)
 			return
 		}
 
 		// 1. Persist.
 		prevHS, prevLast := n.storage.hs, n.storage.lastIndex()
-		c.persist(n, rd.HardState, rd.Entries)
+		c.persist(n, rd.HardState, rd.Snapshot, rd.Entries)
 		if !rd.HardState.IsEmpty() {
 			n.term = rd.HardState.Term
 		}
@@ -267,23 +289,82 @@ func (c *Cluster) handleReady(n *simNode) {
 			c.send(m)
 		}
 
-		// 3. Apply.
+		// 3. Apply: a snapshot from the leader first, then entries.
+		if rd.Snapshot != nil {
+			c.tracef("%v installed snapshot at %d", n.id, rd.Snapshot.Meta.Index)
+			c.restoreStateMachine(n, *rd.Snapshot)
+			c.SnapshotsInstalled++
+		}
 		for _, e := range rd.CommittedEntries {
 			c.check.onApply(n, e)
 			n.applied = append(n.applied, e)
 		}
 		n.raft.Advance(rd)
+		c.maybeCompact(n)
 	}
 }
 
+// restoreStateMachine replaces a node's state machine with a snapshot.
+func (c *Cluster) restoreStateMachine(n *simNode, snap raft.Snapshot) {
+	ents, err := decodeApplied(snap.Data)
+	if err != nil {
+		c.fail(fmt.Errorf("%v: snapshot %d: %w", n.id, snap.Meta.Index, err))
+		return
+	}
+	c.check.onRestore(n, snap.Meta, ents)
+	n.applied = ents
+}
+
+// maybeCompact takes a snapshot once enough applied entries accumulated,
+// the way a real driver does after applying.
+func (c *Cluster) maybeCompact(n *simNode) {
+	if c.opts.SnapshotEvery <= 0 || n.raft == nil || c.err != nil {
+		return
+	}
+	applied := uint64(len(n.applied))
+	var snapIndex uint64
+	if s := n.raft.LastSnapshot(); s != nil {
+		snapIndex = s.Meta.Index
+	}
+	if applied < snapIndex+uint64(c.opts.SnapshotEvery) {
+		return
+	}
+	if err := n.raft.Compact(applied, encodeApplied(n.applied)); err != nil {
+		c.fail(fmt.Errorf("%v: compact to %d: %w", n.id, applied, err))
+		return
+	}
+	snap := *n.raft.LastSnapshot()
+	suffix, err := n.raft.Entries(applied+1, n.raft.LastIndex()+1)
+	if err != nil {
+		c.fail(fmt.Errorf("%v: entries after snapshot: %w", n.id, err))
+		return
+	}
+	n.storage.setSnapshot(snap, suffix)
+	if n.disk != nil {
+		if err := n.disk.SaveSnapshot(snap, suffix); err != nil {
+			c.fail(fmt.Errorf("%v: save snapshot: %w", n.id, err))
+		}
+	}
+	c.SnapshotsTaken++
+}
+
 // persist writes to the durable-state model and, if enabled, to disk.
-func (c *Cluster) persist(n *simNode, hs raft.HardState, ents []raft.Entry) {
+func (c *Cluster) persist(n *simNode, hs raft.HardState, snap *raft.Snapshot, ents []raft.Entry) {
+	// Same order and effect as storage.Save: term and vote, then the
+	// snapshot (which raises the commit index to it), then the entries
+	// and the commit index.
 	if !hs.IsEmpty() {
-		n.storage.hs = hs
+		n.storage.hs.Term, n.storage.hs.Vote = hs.Term, hs.Vote
+	}
+	if snap != nil {
+		n.storage.setSnapshot(*snap, nil)
 	}
 	n.storage.append(ents)
+	if !hs.IsEmpty() {
+		n.storage.hs.Commit = max(n.storage.hs.Commit, hs.Commit)
+	}
 	if n.disk != nil {
-		if err := n.disk.Save(hs, ents); err != nil {
+		if err := n.disk.Save(hs, snap, ents); err != nil {
 			c.fail(fmt.Errorf("%v: save: %w", n.id, err))
 		}
 	}
@@ -301,27 +382,34 @@ func (c *Cluster) crashMidReady(n *simNode, rd raft.Ready) {
 	commitRec := !hs.IsEmpty() && hs.Commit > prev.Commit
 
 	kept := raft.HardState{}
+	var snap *raft.Snapshot
 	var ents []raft.Entry
 	if !tvChanged || c.rng.IntN(2) == 0 {
-		records := len(rd.Entries)
-		if commitRec {
-			records++
-		}
-		k := c.rng.IntN(records + 1)
-		ents = rd.Entries[:min(k, len(rd.Entries))]
 		kept = prev
 		if tvChanged {
 			kept.Term, kept.Vote = hs.Term, hs.Vote
 		}
-		if commitRec && k == records {
-			kept.Commit = hs.Commit
+		// A received snapshot is saved (and fsynced) as one step; only if
+		// it made it can any of the following WAL records.
+		if rd.Snapshot == nil || c.rng.IntN(2) == 0 {
+			snap = rd.Snapshot
+			records := len(rd.Entries)
+			if commitRec {
+				records++
+			}
+			k := c.rng.IntN(records + 1)
+			ents = rd.Entries[:min(k, len(rd.Entries))]
+			if commitRec && k == records {
+				kept.Commit = hs.Commit
+			}
 		}
 		if kept == prev {
 			kept = raft.HardState{}
 		}
 	}
-	c.tracef("%v crashed while persisting: kept %d of %d entries, hard state %+v", n.id, len(ents), len(rd.Entries), kept)
-	c.persist(n, kept, ents)
+	c.tracef("%v crashed while persisting: kept snapshot %v, %d of %d entries, hard state %+v",
+		n.id, snap != nil, len(ents), len(rd.Entries), kept)
+	c.persist(n, kept, snap, ents)
 	if !kept.IsEmpty() {
 		n.term = kept.Term
 	}
@@ -330,9 +418,27 @@ func (c *Cluster) crashMidReady(n *simNode, rd raft.Ready) {
 	if rd.SoftState != nil {
 		n.state = rd.SoftState.State
 	}
-	c.check.afterPersist(n, raft.Ready{SoftState: rd.SoftState, HardState: kept, Entries: ents}, prev, prevLast)
+	c.check.afterPersist(n, raft.Ready{SoftState: rd.SoftState, HardState: kept, Snapshot: snap, Entries: ents}, prev, prevLast)
 	c.MidReadyCrashes++
+	if rd.Snapshot != nil {
+		c.MidReadySnapshotCrashes++
+	}
 	c.Crash(n.id)
+}
+
+func sameSnapshot(a, b *raft.Snapshot) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Meta.Index == b.Meta.Index && a.Meta.Term == b.Meta.Term &&
+		slices.Equal(a.Meta.Voters, b.Meta.Voters) && string(a.Data) == string(b.Data)
+}
+
+func snapIndexOf(s *raft.Snapshot) uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.Meta.Index
 }
 
 func sameEntry(a, b raft.Entry) bool {
@@ -459,7 +565,7 @@ func (c *Cluster) Applied(id raft.NodeID, index uint64) (raft.Entry, bool) {
 // AppliedIndex returns the highest index a running node applied.
 func (c *Cluster) AppliedIndex(id raft.NodeID) uint64 { return uint64(len(c.node(id).applied)) }
 
-// LogTerms returns a running node's persisted log as a list of terms.
+// LogTerms returns the terms of a node's persisted log after its snapshot.
 func (c *Cluster) LogTerms(id raft.NodeID) []uint64 {
 	n := c.node(id)
 	out := make([]uint64, len(n.storage.ents))
@@ -485,4 +591,4 @@ func CmdValue(data []byte) (uint64, bool) {
 }
 
 // SetCrashMidReady changes the probability of crashing while persisting.
-func (c *Cluster) SetCrashMidReady(p float64) { c.opts.CrashMidReady = p }
+func (c *Cluster) SetCrashMidReady(p float64) { c.opts.CrashMidReady, c.opts.CrashMidSnapshot = p, p }

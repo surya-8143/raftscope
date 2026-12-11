@@ -40,6 +40,10 @@ const (
 	recEntry recordType = 1
 	// recCommit holds the commit index.
 	recCommit recordType = 2
+	// recSnapshot marks that the state up to (index, term) now lives in a
+	// snapshot file. Replay keeps the entries after the marker point if the
+	// log holds that entry, and discards the whole log otherwise.
+	recSnapshot recordType = 3
 )
 
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
@@ -288,3 +292,41 @@ func (w *wal) close() error {
 
 // segments returns the number of segment files.
 func (w *wal) segments() int { return len(w.seqs) }
+
+// rotate makes everything so far durable and starts a new segment. It
+// returns the new segment's sequence number.
+func (w *wal) rotate() (uint64, error) {
+	if err := w.bw.Flush(); err != nil {
+		return 0, err
+	}
+	if err := w.fsync(w.f); err != nil {
+		return 0, err
+	}
+	if err := w.f.Close(); err != nil {
+		return 0, err
+	}
+	seq := w.seqs[len(w.seqs)-1] + 1
+	return seq, w.createSegment(seq)
+}
+
+// removeBefore deletes every segment older than seq. It deletes the newest
+// first, so a crash part-way leaves the oldest segments, which still replay
+// as a valid (older) history that the newer snapshot marker then resets.
+func (w *wal) removeBefore(seq uint64) error {
+	keep := w.seqs[:0:0]
+	var old []uint64
+	for _, s := range w.seqs {
+		if s < seq {
+			old = append(old, s)
+		} else {
+			keep = append(keep, s)
+		}
+	}
+	for i := len(old) - 1; i >= 0; i-- {
+		if err := os.Remove(filepath.Join(w.dir, segmentName(old[i]))); err != nil {
+			return err
+		}
+	}
+	w.seqs = keep
+	return syncDir(w.dir, w.noSync)
+}

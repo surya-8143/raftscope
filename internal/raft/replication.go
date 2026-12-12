@@ -144,6 +144,7 @@ func (r *Raft) handleAppendResp(m Message) {
 	pr.recentActive = true
 	if m.ReadSeq > pr.readSeq {
 		pr.readSeq = m.ReadSeq
+		r.releaseReads()
 	}
 
 	if pr.state == ProgressSnapshot {
@@ -220,5 +221,6 @@ func (r *Raft) maybeCommit() bool {
 	}
 	r.log.commitTo(mci)
 	r.event(Event{Type: EventCommit, Index: mci})
+	r.startWaitingReads()
 	return true
 }

@@ -29,10 +29,10 @@ func newRootCmd() *cobra.Command {
 		SilenceErrors: true,
 	}
 	root.AddCommand(
-		notYet("node", "Run a single Raft node"),
+		newNodeCmd(),
 		notYet("gateway", "Run the HTTP/WebSocket gateway and dashboard"),
-		notYet("cluster", "Run a local cluster: gateway + N nodes + dashboard"),
-		notYet("kv", "Key-value client: put | get | del | cas"),
+		newClusterCmd(),
+		newKVCmd(),
 		notYet("bench", "Closed-loop benchmark against a cluster"),
 	)
 	return root

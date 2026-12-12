@@ -76,6 +76,16 @@ type simNode struct {
 	group        int
 }
 
+// simRead is a ReadIndex request and, once confirmed, its answer.
+type simRead struct {
+	node raft.NodeID
+	// frontier is how many entries were known committed when the read was
+	// issued: a linearizable read must reflect at least those.
+	frontier uint64
+	index    uint64
+	served   bool
+}
+
 // Cluster is a simulated Raft cluster.
 type Cluster struct {
 	opts  Options
@@ -99,6 +109,10 @@ type Cluster struct {
 	// snapshots installed from a leader.
 	SnapshotsTaken, SnapshotsInstalled int
 
+	// Linearizable reads issued with ReadIndex, by request context.
+	nextRead uint64
+	reads    map[uint64]*simRead
+
 	check *checker
 	err   error
 }
@@ -109,6 +123,7 @@ func New(opts Options) *Cluster {
 		panic("sim: need at least one node")
 	}
 	c := &Cluster{
+		reads:   map[uint64]*simRead{},
 		opts:    opts,
 		seed:    opts.Seed,
 		rng:     rand.New(rand.NewPCG(opts.Seed, 0x9e3779b97f4a7c15)),
@@ -283,6 +298,9 @@ func (c *Cluster) handleReady(n *simNode) {
 			c.tracef("%v is now %v (term %d, lead %v)", n.id, n.state, n.term, rd.SoftState.Lead)
 		}
 		c.check.afterPersist(n, rd, prevHS, prevLast)
+		for _, rs := range rd.ReadStates {
+			c.check.onRead(n, rs, c.reads[rs.RequestCtx])
+		}
 
 		// 2. Send.
 		for _, m := range rd.Messages {
@@ -551,6 +569,44 @@ func (c *Cluster) Propose(id raft.NodeID, data []byte) (index, term uint64, ok b
 	}
 	c.handleReady(n)
 	return index, term, true
+}
+
+// ReadIndex issues a linearizable read on a node. ok is false if the node
+// is down or not the leader. The read's answer, if it ever comes, is
+// checked against everything committed before it was issued.
+func (c *Cluster) ReadIndex(id raft.NodeID) (ctx uint64, ok bool) {
+	n := c.node(id)
+	if n.raft == nil || c.err != nil {
+		return 0, false
+	}
+	c.nextRead++
+	ctx = c.nextRead
+	if err := n.raft.ReadIndex(ctx); err != nil {
+		return 0, false
+	}
+	c.reads[ctx] = &simRead{node: id, frontier: c.CommittedIndex()}
+	c.handleReady(n)
+	return ctx, true
+}
+
+// ReadResult returns the confirmed index of a read, if it was answered.
+func (c *Cluster) ReadResult(ctx uint64) (index uint64, ok bool) {
+	r := c.reads[ctx]
+	if r == nil || !r.served {
+		return 0, false
+	}
+	return r.index, true
+}
+
+// ReadsServed counts the reads that were answered.
+func (c *Cluster) ReadsServed() int {
+	n := 0
+	for _, r := range c.reads {
+		if r.served {
+			n++
+		}
+	}
+	return n
 }
 
 // Applied returns the entry a node applied at index, if it has.

@@ -234,6 +234,9 @@ type Ready struct {
 	Messages []Message
 	// CommittedEntries must be applied, in order, after persisting.
 	CommittedEntries []Entry
+	// ReadStates are confirmed linearizable reads (see ReadIndex): each may
+	// be served once the state machine has applied its Index.
+	ReadStates []ReadState
 	// Events describe what happened inside the core, for observability.
 	Events []Event
 }

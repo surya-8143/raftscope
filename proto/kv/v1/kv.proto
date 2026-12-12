@@ -1,0 +1,106 @@
+syntax = "proto3";
+
+package kv.v1;
+
+// KVService is the replicated key-value store. Writes go through the Raft
+// log on the leader; a server that is not the leader fails the call with
+// FAILED_PRECONDITION (leader known, see NotLeader in the status details)
+// or UNAVAILABLE (no leader known yet).
+service KVService {
+  rpc Put(PutRequest) returns (PutResponse);
+  rpc Get(GetRequest) returns (GetResponse);
+  rpc Delete(DeleteRequest) returns (DeleteResponse);
+  rpc CompareAndSwap(CompareAndSwapRequest) returns (CompareAndSwapResponse);
+}
+
+// Session makes a write execute exactly once. A client picks a random
+// client_id and numbers its writes 1, 2, 3...; it sends one write at a time
+// and retries it with the same seq until it gets an answer. A write whose
+// seq the server already executed returns the original result. client_id 0
+// means no session: the write may execute more than once if retried.
+message Session {
+  uint64 client_id = 1;
+  uint64 seq = 2;
+}
+
+// ResponseHeader says who answered and where in the log the operation took
+// effect: the index of the write's log entry, or the read index of a read.
+message ResponseHeader {
+  uint64 node_id = 1;
+  uint64 term = 2;
+  uint64 index = 3;
+}
+
+message PutRequest {
+  Session session = 1;
+  string key = 2;
+  bytes value = 3;
+}
+
+message PutResponse {
+  ResponseHeader header = 1;
+}
+
+enum Consistency {
+  // Defaults to linearizable.
+  CONSISTENCY_UNSPECIFIED = 0;
+  // Served by the leader after confirming its leadership (ReadIndex).
+  CONSISTENCY_LINEARIZABLE = 1;
+  // Served by any server from its local state, which may lag behind.
+  CONSISTENCY_STALE = 2;
+}
+
+message GetRequest {
+  string key = 1;
+  Consistency consistency = 2;
+}
+
+message GetResponse {
+  ResponseHeader header = 1;
+  bool found = 2;
+  bytes value = 3;
+}
+
+message DeleteRequest {
+  Session session = 1;
+  string key = 2;
+}
+
+message DeleteResponse {
+  ResponseHeader header = 1;
+  bool deleted = 2;
+}
+
+// CompareAndSwapRequest sets key to value if its current value equals
+// expected, or, with expect_absent, if the key does not exist.
+message CompareAndSwapRequest {
+  Session session = 1;
+  string key = 2;
+  bytes expected = 3;
+  bool expect_absent = 4;
+  bytes value = 5;
+}
+
+message CompareAndSwapResponse {
+  ResponseHeader header = 1;
+  bool swapped = 2;
+  // found and current describe the value before the operation.
+  bool found = 3;
+  bytes current = 4;
+}
+
+// NotLeader is attached to FAILED_PRECONDITION errors from a server that
+// is not the leader.
+message NotLeader {
+  uint64 leader_id = 1;
+  string leader_addr = 2;
+}
+
+// Command is the payload of a write's log entry.
+message Command {
+  oneof op {
+    PutRequest put = 1;
+    DeleteRequest delete = 2;
+    CompareAndSwapRequest compare_and_swap = 3;
+  }
+}

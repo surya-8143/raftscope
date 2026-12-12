@@ -200,3 +200,23 @@ func (c *Cluster) Leaders() map[uint64]raft.NodeID { return c.check.leaderOf }
 
 // CommittedIndex returns the highest index known committed anywhere.
 func (c *Cluster) CommittedIndex() uint64 { return uint64(len(c.check.committed)) }
+
+// onRead checks a confirmed linearizable read: it must come from the node
+// it was issued to, only once, and its index must cover every entry that
+// was committed (anywhere) before the read was issued; otherwise a deposed
+// leader could serve stale data.
+func (k *checker) onRead(n *simNode, rs raft.ReadState, r *simRead) {
+	switch {
+	case r == nil || r.node != n.id:
+		k.fail("%v answered read %d, which it was never asked", n.id, rs.RequestCtx)
+	case r.served:
+		k.fail("%v answered read %d twice", n.id, rs.RequestCtx)
+	case rs.Index < r.frontier:
+		k.fail("linearizability violated: %v confirmed read %d at index %d, but %d entries had committed before it was issued",
+			n.id, rs.RequestCtx, rs.Index, r.frontier)
+	case rs.Index > n.lastCommit:
+		k.fail("%v confirmed read %d at index %d beyond its commit index %d", n.id, rs.RequestCtx, rs.Index, n.lastCommit)
+	default:
+		r.served, r.index = true, rs.Index
+	}
+}

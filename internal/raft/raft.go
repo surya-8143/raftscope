@@ -93,12 +93,17 @@ type Raft struct {
 	pendingInstall *Snapshot
 	snapRecv       *Snapshot
 
-	rng           *rand.Rand
-	maxMsgSize    uint64
-	maxInflight   int
-	chunkSize     uint64
-	emitEvents    bool
-	readSeq       uint64
+	rng         *rand.Rand
+	maxMsgSize  uint64
+	maxInflight int
+	chunkSize   uint64
+	emitEvents  bool
+	readSeq     uint64
+	// Pending linearizable reads (readindex.go).
+	readWaiting   []uint64
+	readQueue     []readRequest
+	readFlush     bool
+	readStates    []ReadState
 	prevHard      HardState
 	prevSoft      SoftState
 	lastNotedTerm uint64
@@ -302,6 +307,8 @@ func (r *Raft) HasReady() bool {
 		r.log.hasUnstable() ||
 		r.log.hasNextCommitted() ||
 		r.pendingInstall != nil ||
+		r.readFlush ||
+		len(r.readStates) > 0 ||
 		len(r.msgs) > 0 ||
 		len(r.events) > 0
 }
@@ -309,14 +316,17 @@ func (r *Raft) HasReady() bool {
 // Ready returns the pending work. The caller must handle it (persist, send,
 // apply) and call Advance before calling Step, Tick, Propose or Ready again.
 func (r *Raft) Ready() Ready {
+	r.flushReads()
 	rd := Ready{
 		Entries:          r.log.unstableEntries(),
 		CommittedEntries: r.log.nextCommitted(),
 		Messages:         r.msgs,
 		Events:           r.events,
 		Snapshot:         r.pendingInstall,
+		ReadStates:       r.readStates,
 	}
 	r.pendingInstall = nil
+	r.readStates = nil
 	if ss := r.softState(); ss != r.prevSoft {
 		rd.SoftState = &ss
 		r.prevSoft = ss
@@ -385,6 +395,9 @@ func (r *Raft) Entries(lo, hi uint64) ([]Entry, error) {
 	return r.log.slice(lo, hi, 0), nil
 }
 
+// CurrentTerm returns the node's current term.
+func (r *Raft) CurrentTerm() uint64 { return r.term }
+
 // LastIndex returns the index of the last log entry.
 func (r *Raft) LastIndex() uint64 { return r.log.lastIndex() }
 
@@ -436,6 +449,9 @@ func (r *Raft) becomeFollower(term uint64, lead NodeID) {
 	if term > r.term {
 		r.term = term
 		r.vote = None
+	}
+	if wasLeader {
+		r.dropReads()
 	}
 	r.state = StateFollower
 	r.lead = lead

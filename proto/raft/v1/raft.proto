@@ -1,0 +1,70 @@
+syntax = "proto3";
+
+package raft.v1;
+
+// RaftPeerService carries Raft messages between servers. Each server keeps
+// one client stream open to each peer and sends every message for that peer
+// on it. Delivery is best effort: Raft tolerates lost, duplicated and
+// reordered messages, so a broken stream just drops what was in flight.
+service RaftPeerService {
+  rpc Stream(stream StreamRequest) returns (StreamResponse);
+}
+
+message StreamRequest {
+  repeated Message messages = 1;
+}
+
+message StreamResponse {}
+
+enum MessageType {
+  MESSAGE_TYPE_UNSPECIFIED = 0;
+  MESSAGE_TYPE_VOTE = 1;
+  MESSAGE_TYPE_VOTE_RESP = 2;
+  MESSAGE_TYPE_PRE_VOTE = 3;
+  MESSAGE_TYPE_PRE_VOTE_RESP = 4;
+  MESSAGE_TYPE_APP = 5;
+  MESSAGE_TYPE_APP_RESP = 6;
+  MESSAGE_TYPE_SNAP = 7;
+  MESSAGE_TYPE_SNAP_RESP = 8;
+  MESSAGE_TYPE_TIMEOUT_NOW = 9;
+}
+
+enum EntryType {
+  ENTRY_TYPE_UNSPECIFIED = 0;
+  ENTRY_TYPE_NORMAL = 1;
+  ENTRY_TYPE_CONF_CHANGE = 2;
+}
+
+message Entry {
+  uint64 term = 1;
+  uint64 index = 2;
+  EntryType type = 3;
+  bytes data = 4;
+}
+
+message SnapshotMeta {
+  uint64 index = 1;
+  uint64 term = 2;
+  repeated uint64 voters = 3;
+}
+
+// Message mirrors raft.Message; see internal/raft/types.go for the meaning
+// of each field per message type.
+message Message {
+  MessageType type = 1;
+  uint64 from = 2;
+  uint64 to = 3;
+  uint64 term = 4;
+  uint64 index = 5;
+  uint64 log_term = 6;
+  repeated Entry entries = 7;
+  uint64 commit = 8;
+  bool reject = 9;
+  uint64 conflict_index = 10;
+  uint64 conflict_term = 11;
+  uint64 read_seq = 12;
+  SnapshotMeta snap_meta = 13;
+  uint64 offset = 14;
+  bytes chunk = 15;
+  bool done = 16;
+}

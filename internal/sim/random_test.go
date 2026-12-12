@@ -82,9 +82,9 @@ func TestRandomizedSim(t *testing.T) {
 	close(work)
 	wg.Wait()
 
-	t.Logf("%d seeds: %d ticks, %d leaders elected, %d entries committed, %d crashes (%d while persisting), %d partitions, %d snapshots taken, %d installed (%d interrupted by a crash), %d runs on disk",
+	t.Logf("%d seeds: %d ticks, %d leaders elected, %d entries committed, %d crashes (%d while persisting), %d partitions, %d snapshots taken, %d installed (%d interrupted by a crash), %d of %d reads confirmed, %d runs on disk",
 		len(seeds), stats.ticks, stats.leaders, stats.committed, stats.crashes, stats.midReady, stats.partitions,
-		stats.snapshots, stats.installs, stats.installCrashes, stats.disk)
+		stats.snapshots, stats.installs, stats.installCrashes, stats.readsServed, stats.reads, stats.disk)
 	for i, f := range failures {
 		if i == 5 {
 			t.Errorf("... and %d more failing seeds", len(failures)-5)
@@ -96,7 +96,7 @@ func TestRandomizedSim(t *testing.T) {
 
 type runStats struct {
 	ticks, leaders, committed, crashes, midReady, partitions, disk int
-	snapshots, installs, installCrashes                            int
+	snapshots, installs, installCrashes, reads, readsServed        int
 }
 
 func (s *runStats) add(o runStats) {
@@ -110,6 +110,8 @@ func (s *runStats) add(o runStats) {
 	s.snapshots += o.snapshots
 	s.installs += o.installs
 	s.installCrashes += o.installCrashes
+	s.reads += o.reads
+	s.readsServed += o.readsServed
 }
 
 func randomNet(rng *rand.Rand) NetConfig {
@@ -178,6 +180,19 @@ func runRandomized(seed uint64, ticks int, trace func(string, ...any), diskDir s
 					for range 1 + rng.IntN(3) {
 						cmd++
 						c.Propose(id, Cmd(cmd))
+					}
+				}
+			}
+		}
+		// Linearizable reads on every node that thinks it leads, deposed
+		// leaders included; the checker validates each confirmed one.
+		if rng.IntN(4) == 0 {
+			for _, id := range c.IDs() {
+				if s, up := c.Status(id); up && s.State == raft.StateLeader {
+					for range 1 + rng.IntN(2) {
+						if _, ok := c.ReadIndex(id); ok {
+							st.reads++
+						}
 					}
 				}
 			}
@@ -281,6 +296,26 @@ func runRandomized(seed uint64, ticks int, trace func(string, ...any), diskDir s
 		}
 		return st, fmt.Errorf("seed %d: not every node caught up to index %d after healing", seed, index)
 	}
+	// A read at the leader must be answered, and reflect the final entry.
+	for _, id := range c.IDs() {
+		if s, _ := c.Status(id); s.State != raft.StateLeader {
+			continue
+		}
+		ctx, ok := c.ReadIndex(id)
+		if !ok {
+			continue
+		}
+		answered := func() bool { _, ok := c.ReadResult(ctx); return ok }
+		if !c.RunUntil(1000, answered) {
+			if err := c.Err(); err != nil {
+				return st, err
+			}
+			return st, fmt.Errorf("seed %d: read at leader %v not answered after healing", seed, id)
+		}
+		if got, _ := c.ReadResult(ctx); got < index {
+			return st, fmt.Errorf("seed %d: read at %v answered at index %d, before the final entry %d", seed, id, got, index)
+		}
+	}
 	// Every node must hold the same applied log up to that index.
 	for i := uint64(1); i <= index; i++ {
 		var ref raft.Entry
@@ -299,6 +334,7 @@ func runRandomized(seed uint64, ticks int, trace func(string, ...any), diskDir s
 	st.leaders = len(c.Leaders())
 	st.committed = int(c.CommittedIndex())
 	st.snapshots, st.installs, st.installCrashes = c.SnapshotsTaken, c.SnapshotsInstalled, c.MidReadySnapshotCrashes
+	st.readsServed = c.ReadsServed()
 	return st, c.Err()
 }
 

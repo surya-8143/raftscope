@@ -3,6 +3,7 @@ module github.com/surya-8143/raftscope
 go 1.27.4
 
 require (
+	github.com/anishathalye/porcupine v1.3.1
 	github.com/spf13/cobra v1.10.2
 	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12

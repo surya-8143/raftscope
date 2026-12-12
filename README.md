@@ -2,7 +2,7 @@
 
 **A replicated key-value database built on Raft consensus, written from scratch in Go, with a live visual chaos lab in the browser.**
 
-> Status: under construction. Done so far: Phase 0 (setup), Phase 1 (the pure Raft core with leader election and log replication, plus the deterministic simulator), Phase 2 (a crash-safe write-ahead log and crash recovery), Phase 3 (snapshots, log compaction and chunked snapshot transfer), Phase 4 (the key-value service over gRPC, with linearizable ReadIndex reads, exactly-once writes and a CLI) and Phase 5 (PreVote, CheckQuorum, leadership transfer, single-server membership changes with learners, the Admin service with an event stream, and fault injection on every link). See [docs/PLAN.md](docs/PLAN.md) for the full plan.
+> Status: under construction. Done so far: Phase 0 (setup), Phase 1 (the pure Raft core with leader election and log replication, plus the deterministic simulator), Phase 2 (a crash-safe write-ahead log and crash recovery), Phase 3 (snapshots, log compaction and chunked snapshot transfer), Phase 4 (the key-value service over gRPC, with linearizable ReadIndex reads, exactly-once writes and a CLI) and Phase 5 (PreVote, CheckQuorum, leadership transfer, single-server membership changes with learners, the Admin service with an event stream, and fault injection on every link) and Phase 6 (a linearizability harness: real node processes are killed, partitioned and slowed down while clients run, and Porcupine checks every history). See [docs/PLAN.md](docs/PLAN.md) for the full plan.
 
 ## What it is
 
@@ -26,6 +26,7 @@
 | `internal/kv` | key-value state machine with client sessions, the KV gRPC service and the client library |
 | `internal/supervisor` | runs a local cluster of node processes |
 | `test/integration` | multi-node tests over real gRPC |
+| `test/linearizability` | Porcupine linearizability checks of real node processes under randomized faults |
 | `web/` | React + TypeScript dashboard |
 | `docs/` | plan, design, API, testing and benchmark docs |
 | `scripts/` | PowerShell helpers for Windows (`build`, `test`, `gen`, `dev`) |
@@ -80,15 +81,42 @@ Each node can also be started by hand. PreVote and CheckQuorum are on by default
 
 A new cluster starts from a committed first log entry that names the initial voters and their addresses, written by every initial node on its first start. A joining node has no such entry: it learns the configuration history from the leader's log or snapshot. Data directories from before Phase 5 lack this entry: such clusters still run, but to add nodes, start a new cluster with `--fresh`.
 
-## Testing the consensus core
+## How correctness is checked
 
-The simulator runs whole clusters in one goroutine on a fake clock. A seed decides every message delay, drop, duplicate, partition and crash, and an invariant checker verifies Raft's safety properties after every step. Crashes can strike while a node is persisting, losing writes that were not yet fsynced. Linearizable reads are issued on every node that believes it leads, and each answered read is checked against everything committed before it was issued. Most seeds also compact their logs into snapshots, so lagging and restarted nodes catch up through chunked snapshot transfers, and crashes can hit while a received snapshot is being saved. Every tenth seed also mirrors each node onto the real on-disk storage and checks that recovery returns exactly the state that was made durable. Seeds also switch PreVote and CheckQuorum on and off, transfer leadership, and on half of the seeds add spare servers as learners, promote them and remove members. The checker then also verifies that every leader is a voter of its own configuration and that a leader changes the configuration only one server at a time, after committing an entry of its own term. A dedicated test replays the membership bug Ongaro reported in 2015 and shows that this rule prevents it.
+Correctness is checked at four layers: unit tests, a deterministic simulator of the Raft core, integration tests over real gRPC, and linearizability checks of real node processes. [docs/TESTING.md](docs/TESTING.md) explains each layer, the invariants, and the bugs that were planted on purpose to check that the tests catch them.
+
+**The simulator** runs whole clusters in one goroutine on a fake clock. A seed decides every message delay, drop, duplicate, partition and crash. After every step, an invariant checker verifies Raft's safety properties:
+
+- election safety, log matching, leader completeness and state machine safety;
+- durable terms and votes;
+- linearizable ReadIndex reads;
+- single-server membership changes.
+
+Seeds also vary the faults and features:
+
+- Crashes strike while a node is persisting, losing writes that were not yet fsynced.
+- Logs are compacted into snapshots and sent to lagging nodes in chunks.
+- PreVote and CheckQuorum are switched on and off.
+- The leadership is transferred.
+- On half of the seeds, servers join and leave.
+
+Every tenth seed also runs on the real on-disk storage. A dedicated test replays the membership bug Ongaro reported in 2015.
+
+**The linearizability harness** starts five real `raftscope node` processes, with fsync on. For 10 seconds, ten clients issue random `Get`, `Put`, `Delete` and `CompareAndSwap` operations. Meanwhile, a chaos goroutine:
+
+- kills and restarts nodes, the leader included;
+- partitions the network;
+- slows down clocks and links;
+- drops, duplicates and reorders messages;
+- moves the leadership around.
+
+Then everything is healed. The harness checks that all replicas hold the same values, and [Porcupine](https://github.com/anishathalye/porcupine) checks that the recorded history is linearizable. A failed run leaves an HTML visualization of the history, with the faults on the same timeline, in `test/linearizability/failures/`.
 
 ```powershell
-go test -race ./internal/raft/... ./internal/sim/...                    # unit and scenario tests
-go test -race ./test/integration                                       # 3- and 5-node clusters over gRPC, Admin service included
-go test ./internal/sim -run TestRandomizedSim -seeds=1000               # 1000 randomized runs
+go test -race ./...                                                     # unit, simulator, integration and 3 linearizability runs
+go test -race ./internal/sim -run TestRandomizedSim -seeds=1000         # 1000 randomized simulator runs
 go test ./internal/sim -run TestRandomizedSim -seed=42 -simtrace        # replay one seed with a full trace
+go test -race ./test/linearizability -long -timeout 180m                # 100 linearizability runs
 ```
 
 ## License

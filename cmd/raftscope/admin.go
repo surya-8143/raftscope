@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 
 	adminv1 "github.com/surya-8143/raftscope/gen/admin/v1"
+	"github.com/surya-8143/raftscope/internal/kv"
 	"github.com/surya-8143/raftscope/internal/raft"
 	"github.com/surya-8143/raftscope/internal/supervisor"
 )
@@ -32,7 +32,7 @@ func (a *admins) client(addr string) (adminv1.AdminServiceClient, error) {
 	conn := a.conns[addr]
 	if conn == nil {
 		var err error
-		if conn, err = grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials())); err != nil {
+		if conn, err = grpc.NewClient(addr, kv.DialOptions()...); err != nil {
 			return nil, err
 		}
 		a.conns[addr] = conn

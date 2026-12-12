@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
@@ -45,6 +46,20 @@ type Client struct {
 	conns  map[string]*grpc.ClientConn
 	leader string // best guess of the leader's address
 	next   int    // endpoint to try when there is no guess
+}
+
+// DialOptions are the options the client connects to a server with:
+// plaintext, and reconnecting quickly, so that a restarted server is
+// usable again within a second rather than after gRPC's default backoff of
+// up to two minutes.
+func DialOptions() []grpc.DialOption {
+	return []grpc.DialOption{
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff:           backoff.Config{BaseDelay: 50 * time.Millisecond, Multiplier: 1.6, Jitter: 0.2, MaxDelay: time.Second},
+			MinConnectTimeout: time.Second,
+		}),
+	}
 }
 
 // NewClient returns a client for the servers at endpoints.
@@ -90,7 +105,7 @@ func (c *Client) conn(addr string) (kvv1.KVServiceClient, error) {
 	conn, ok := c.conns[addr]
 	if !ok {
 		var err error
-		conn, err = grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		conn, err = grpc.NewClient(addr, DialOptions()...)
 		if err != nil {
 			return nil, err
 		}
@@ -124,6 +139,16 @@ func (c *Client) forget(addr string) {
 	if c.leader == addr {
 		c.leader = ""
 	}
+	c.mu.Unlock()
+}
+
+// ForgetLeader drops the client's guess of the leader: the next request
+// goes to the next server in the list, which answers it if it leads and
+// redirects it otherwise. Tests use it to make requests reach every
+// server.
+func (c *Client) ForgetLeader() {
+	c.mu.Lock()
+	c.leader = ""
 	c.mu.Unlock()
 }
 

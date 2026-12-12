@@ -33,10 +33,18 @@ func newClusterCmd() *cobra.Command {
 		Long: `Starts one "raftscope node" process per server on consecutive ports and
 prints their logs. While it runs, type commands on its input:
 
-  kill <id>    kill a node's process (a crash)
-  start <id>   start a stopped node again
-  status       show which nodes run, with their process IDs
-  quit         stop everything (Ctrl+C does the same)`,
+  kill <id>              kill a node's process (a crash)
+  start <id>             start a stopped node again
+  status                 show each node's process, role, term and commit index
+  add                    start a new node and add it (learner, then voter)
+  remove <id>            remove a node from the configuration and stop it
+  transfer <id>          hand leadership to another voter
+  isolate <id>           cut a node off from all others (link rules)
+  heal                   undo every isolate
+  prevote on|off         toggle PreVote on every node
+  checkquorum on|off     toggle CheckQuorum on every node
+  slow <1-100>           slow every node's clock down (1 is normal speed)
+  quit                   stop everything (Ctrl+C does the same)`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if fresh {
@@ -71,7 +79,9 @@ prints their logs. While it runs, type commands on its input:
 			sig := make(chan os.Signal, 1)
 			signal.Notify(sig, os.Interrupt)
 			quit := make(chan struct{})
-			go readCommands(sup, quit)
+			var adm admins
+			defer adm.close()
+			go readCommands(sup, &adm, quit)
 			// On Ctrl+C the console interrupts the nodes too, and they stop on
 			// their own; on "quit" they are killed. Both are safe, as each
 			// node has made everything it acknowledged durable.
@@ -99,16 +109,31 @@ prints their logs. While it runs, type commands on its input:
 }
 
 func printStatus(sup *supervisor.Supervisor) {
+	peers := sup.Peers()
 	for _, id := range sup.IDs() {
 		pid := "stopped"
 		if p := sup.PID(id); p != 0 {
 			pid = fmt.Sprintf("pid %d", p)
 		}
-		sup.Printf("%v  %-15s  %-10s  data %s", id, sup.Peers()[id], pid, sup.DataDir(id))
+		sup.Printf("%v  %-15s  %-10s  data %s", id, peers[id], pid, sup.DataDir(id))
 	}
 }
 
-func readCommands(sup *supervisor.Supervisor, quit chan<- struct{}) {
+// printRoles shows what each running node reports about itself.
+func printRoles(sup *supervisor.Supervisor, adm *admins) {
+	st := adm.statuses(sup)
+	for _, id := range sup.IDs() {
+		s, ok := st[id]
+		if !ok {
+			continue
+		}
+		role := strings.ToLower(strings.TrimPrefix(s.Role.String(), "ROLE_"))
+		sup.Printf("%v  %-13s term %-4d commit %-7d voters %v learners %v prevote %v checkquorum %v speed 1/%dx",
+			id, role, s.Term, s.Commit, s.Voters, s.Learners, s.PreVote, s.CheckQuorum, s.TimeDilation)
+	}
+}
+
+func readCommands(sup *supervisor.Supervisor, adm *admins, quit chan<- struct{}) {
 	sc := bufio.NewScanner(os.Stdin)
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
@@ -137,11 +162,14 @@ func readCommands(sup *supervisor.Supervisor, quit chan<- struct{}) {
 			}
 		case "status":
 			printStatus(sup)
+			printRoles(sup, adm)
 		case "quit", "exit":
 			close(quit)
 			return
 		default:
-			sup.Printf("commands: kill <id>, start <id>, status, quit")
+			if !adminCommand(sup, adm, fields) {
+				sup.Printf("commands: kill <id>, start <id>, status, add, remove <id>, transfer <id>, isolate <id>, heal, prevote on|off, checkquorum on|off, slow <n>, quit")
+			}
 		}
 	}
 }

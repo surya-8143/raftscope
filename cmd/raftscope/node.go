@@ -27,6 +27,10 @@ func newNodeCmd() *cobra.Command {
 		snapshotEvery uint64
 		logLevel      string
 		noSync        bool
+		join          bool
+		preVote       bool
+		checkQuorum   bool
+		dilation      int
 	)
 	cmd := &cobra.Command{
 		Use:   "node",
@@ -61,9 +65,13 @@ func newNodeCmd() *cobra.Command {
 				return err
 			}
 			n, err := node.Start(node.Config{
-				ID: self, Peers: peerMap, DataDir: dataDir,
+				ID: self, Peers: peerMap, DataDir: dataDir, Join: join,
 				TickInterval: tick, SnapshotEvery: snapshotEvery,
+				PreVote: preVote, CheckQuorum: checkQuorum, TimeDilation: dilation,
 				NoSync: noSync, Logger: logger,
+				// Admin.Crash kills the process: nothing is flushed or
+				// closed, as in a real crash.
+				OnCrash: func() { os.Exit(3) },
 			}, lis)
 			if err != nil {
 				lis.Close()
@@ -89,6 +97,10 @@ func newNodeCmd() *cobra.Command {
 	f.Uint64Var(&snapshotEvery, "snapshot-every", node.DefaultSnapshotEvery, "applied entries between snapshots")
 	f.StringVar(&logLevel, "log-level", "info", "debug, info, warn or error")
 	f.BoolVar(&noSync, "no-sync", false, "skip fsync (faster, but a crash can lose acknowledged writes)")
+	f.BoolVar(&join, "join", false, "join a running cluster instead of bootstrapping a new one (first start only); then add it with the leader's Admin.AddNode")
+	f.BoolVar(&preVote, "prevote", true, "check that an election can be won before starting it (thesis 9.6)")
+	f.BoolVar(&checkQuorum, "checkquorum", true, "step down as leader without contact to a majority (thesis 6.2)")
+	f.IntVar(&dilation, "time-dilation", 1, "slow the clock down this many times (1 to 100)")
 	cmd.MarkFlagRequired("id")
 	cmd.MarkFlagRequired("peers")
 	return cmd

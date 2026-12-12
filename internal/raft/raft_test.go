@@ -422,7 +422,6 @@ func TestRestartRestoresState(t *testing.T) {
 func TestNewRejectsBadConfig(t *testing.T) {
 	for _, cfg := range []Config{
 		{ID: 0, Peers: peers3},
-		{ID: 4, Peers: peers3},
 		{ID: 1, Peers: []NodeID{0, 1}},
 		{ID: 1, Peers: peers3, ElectionTick: 5, HeartbeatTick: 5},
 		{ID: 1, Peers: peers3, HardState: HardState{Term: 1}, Entries: ents(2)},
@@ -431,6 +430,21 @@ func TestNewRejectsBadConfig(t *testing.T) {
 		if _, err := New(cfg); err == nil {
 			t.Errorf("New(%+v) succeeded", cfg)
 		}
+	}
+}
+
+// A server outside the configuration (one about to join) starts, but never
+// campaigns.
+func TestNonMemberNeverCampaigns(t *testing.T) {
+	r, err := New(Config{ID: 4, Peers: peers3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 10 * DefaultElectionTick {
+		r.Tick()
+	}
+	if r.state != StateFollower || r.term != 0 {
+		t.Fatalf("non-member is %v in term %d", r.state, r.term)
 	}
 }
 

@@ -29,8 +29,22 @@ var ErrEmptyProposal = errors.New("raft: empty proposal")
 type Config struct {
 	// ID is this node's identity. It must not be None.
 	ID NodeID
-	// Peers lists every voter of the cluster, including ID.
+	// Peers is the initial set of voters, used only when neither Snapshot
+	// nor a configuration entry in Entries says otherwise. It may be empty
+	// for a server that joins an existing cluster: such a server learns
+	// the configuration from the leader. (Real nodes write the initial
+	// configuration as a ConfBootstrap entry instead; see ConfBootstrap.)
 	Peers []NodeID
+
+	// PreVote makes a server check that it could win before it starts an
+	// election (thesis §9.6), so that a server rejoining after a partition
+	// does not disrupt a working leader. CheckQuorum makes a leader step
+	// down when it has not heard from a majority within an election
+	// timeout (thesis §6.2), and makes followers that heard from a leader
+	// within the minimum election timeout ignore vote requests (§4.2.3).
+	// Both can be changed at runtime with SetPreVote and SetCheckQuorum.
+	PreVote     bool
+	CheckQuorum bool
 
 	// ElectionTick is the minimum election timeout; the actual timeout is
 	// randomized in [ElectionTick, 2*ElectionTick).
@@ -71,10 +85,28 @@ type Raft struct {
 
 	log *raftLog
 
-	// voters is sorted so that every loop over peers is deterministic.
-	voters []NodeID
-	prs    map[NodeID]*progress
-	votes  map[NodeID]bool
+	// voters and learners hold the configuration in effect (conf()),
+	// sorted so that every loop over peers is deterministic. confBase is
+	// the configuration before the first configuration entry in the log
+	// (from the snapshot, or Config.Peers), and confPoints the changes in
+	// the log after it.
+	voters     []NodeID
+	learners   []NodeID
+	confBase   ConfState
+	confPoints []confPoint
+	// pendingConfIndex is the index of the last configuration change a
+	// leader appended (or its last index at election); no other change may
+	// be proposed until it commits.
+	pendingConfIndex uint64
+
+	prs   map[NodeID]*progress
+	votes map[NodeID]bool
+
+	preVote     bool
+	checkQuorum bool
+	// leadTransferee is the server a leader is handing leadership to.
+	leadTransferee  NodeID
+	transferElapsed int
 
 	msgs   []Message
 	events []Event
@@ -118,9 +150,6 @@ func New(cfg Config) (*Raft, error) {
 	voters := slices.Clone(cfg.Peers)
 	slices.Sort(voters)
 	voters = slices.Compact(voters)
-	if !slices.Contains(voters, cfg.ID) {
-		return nil, fmt.Errorf("raft: peers %v do not include self %v", voters, cfg.ID)
-	}
 	if slices.Contains(voters, None) {
 		return nil, errors.New("raft: peers must not contain the zero ID")
 	}
@@ -159,8 +188,10 @@ func New(cfg Config) (*Raft, error) {
 		term:             cfg.HardState.Term,
 		vote:             cfg.HardState.Vote,
 		log:              lg,
-		voters:           voters,
+		confBase:         ConfState{Voters: voters},
 		prs:              make(map[NodeID]*progress, len(voters)),
+		preVote:          cfg.PreVote,
+		checkQuorum:      cfg.CheckQuorum,
 		electionTimeout:  cfg.ElectionTick,
 		heartbeatTimeout: cfg.HeartbeatTick,
 		rng:              cfg.Rand,
@@ -173,6 +204,10 @@ func New(cfg Config) (*Raft, error) {
 	if lt := lg.lastTerm(); lt > r.term {
 		return nil, fmt.Errorf("raft: last log term %d above hard state term %d", lt, r.term)
 	}
+	if cfg.Snapshot != nil {
+		r.confBase = cfg.Snapshot.Meta.Conf()
+	}
+	r.rebuildConf(lg.firstIndex())
 	r.prevHard = r.hardState()
 	r.becomeFollower(r.term, None)
 	r.prevSoft = r.softState()
@@ -204,6 +239,12 @@ func (r *Raft) Step(m Message) error {
 	// Figure 2, "Rules for all servers": a higher term makes us a follower.
 	switch {
 	case m.Term > r.term:
+		if m.Type == MsgVote && r.checkQuorum && !m.Force && r.inLease() {
+			// §4.2.3: while we hear from a leader, a vote request (say from
+			// a removed server) must not depose it. Ignoring is like losing
+			// the message.
+			return nil
+		}
 		if m.Type == MsgPreVote || (m.Type == MsgPreVoteResp && !m.Reject) {
 			// Pre-vote traffic carries a prospective term; adopting it
 			// would defeat the purpose of the pre-vote.
@@ -256,7 +297,19 @@ func (r *Raft) stepFollower(m Message) {
 		} else {
 			r.handleSnapshot(m)
 		}
+	case MsgTimeoutNow:
+		// The leader is handing over leadership: campaign right away,
+		// without a pre-vote, and ask voters to ignore their lease.
+		if r.promotable() {
+			r.campaign(true)
+		}
 	}
+}
+
+// inLease reports whether this server heard from a leader within the
+// minimum election timeout (a leader is always in its own lease).
+func (r *Raft) inLease() bool {
+	return r.lead != None && r.electionElapsed < r.electionTimeout
 }
 
 func (r *Raft) stepCandidate(m Message) {
@@ -294,6 +347,9 @@ func (r *Raft) Propose(data []byte) (index, term uint64, err error) {
 	}
 	if len(data) == 0 {
 		return 0, 0, ErrEmptyProposal
+	}
+	if r.leadTransferee != None {
+		return 0, 0, ErrTransferring
 	}
 	r.appendEntries(Entry{Type: EntryNormal, Data: data})
 	r.bcastAppend()
@@ -367,11 +423,16 @@ func (r *Raft) Status() Status {
 		ElectionElapsed:           r.electionElapsed,
 		RandomizedElectionTimeout: r.randomizedElectionTimeout,
 		HeartbeatElapsed:          r.heartbeatElapsed,
+		Conf:                      r.conf().Clone(),
+		PreVote:                   r.preVote,
+		CheckQuorum:               r.checkQuorum,
+		LeadTransferee:            r.leadTransferee,
 	}
 	if r.state == StateLeader {
-		for _, id := range r.voters {
+		for _, id := range r.members() {
 			pr := r.prs[id]
-			ps := PeerStatus{ID: id, Match: pr.match, Next: pr.next, State: pr.state, Inflight: pr.inflight.count}
+			ps := PeerStatus{ID: id, Match: pr.match, Next: pr.next, State: pr.state, Inflight: pr.inflight.count,
+				Learner: slices.Contains(r.learners, id), RecentActive: pr.recentActive}
 			if pr.state == ProgressSnapshot {
 				ps.PendingSnapshot, ps.SnapshotSent = pr.pendingSnapshot, pr.snapOffset
 			}
@@ -403,6 +464,12 @@ func (r *Raft) LastIndex() uint64 { return r.log.lastIndex() }
 
 // Voters returns the current voter IDs in ascending order.
 func (r *Raft) Voters() []NodeID { return slices.Clone(r.voters) }
+
+// SetPreVote turns PreVote on or off.
+func (r *Raft) SetPreVote(on bool) { r.preVote = on }
+
+// SetCheckQuorum turns CheckQuorum on or off.
+func (r *Raft) SetCheckQuorum(on bool) { r.checkQuorum = on }
 
 func (r *Raft) hardState() HardState {
 	return HardState{Term: r.term, Vote: r.vote, Commit: r.log.committed}
@@ -453,6 +520,7 @@ func (r *Raft) becomeFollower(term uint64, lead NodeID) {
 	if wasLeader {
 		r.dropReads()
 	}
+	r.leadTransferee = None
 	r.state = StateFollower
 	r.lead = lead
 	r.votes = nil
@@ -464,6 +532,20 @@ func (r *Raft) becomeFollower(term uint64, lead NodeID) {
 		r.electionElapsed = 0
 		r.resetRandomizedElectionTimeout()
 	}
+	r.noteState()
+}
+
+// becomePreCandidate starts a pre-vote: the term and vote stay as they
+// are, so a pre-vote that fails leaves no trace.
+func (r *Raft) becomePreCandidate() {
+	if r.state == StateLeader {
+		panic("raft: leader cannot become pre-candidate")
+	}
+	r.state = StatePreCandidate
+	r.lead = None
+	r.votes = make(map[NodeID]bool, len(r.voters))
+	r.electionElapsed = 0
+	r.resetRandomizedElectionTimeout()
 	r.noteState()
 }
 
@@ -490,12 +572,15 @@ func (r *Raft) becomeLeader() {
 	r.votes = nil
 	r.electionElapsed = 0
 	r.heartbeatElapsed = 0
+	r.leadTransferee = None
 	last := r.log.lastIndex()
 	clear(r.prs)
-	for _, id := range r.voters {
+	for _, id := range append(r.members(), r.id) {
 		r.prs[id] = newProgress(last+1, r.maxInflight)
 	}
 	r.prs[r.id].match = last
+	// Any configuration change in the log may still be uncommitted.
+	r.pendingConfIndex = last
 	r.noteState()
 	// A new leader commits an entry from its own term right away so that
 	// earlier entries become committed (Figure 8) and reads can be served.
@@ -512,6 +597,14 @@ func (r *Raft) appendEntries(es ...Entry) {
 		es[i].Index = li + 1 + uint64(i)
 	}
 	r.log.append(es...)
+	for _, e := range es {
+		if e.Type == EntryConfChange {
+			// The new configuration applies as soon as it is in the log.
+			r.noteConfEntry(e)
+			r.setConf(r.conf())
+			r.pendingConfIndex = e.Index
+		}
+	}
 	r.prs[r.id].maybeUpdate(r.log.lastIndex())
 	r.maybeCommit()
 }

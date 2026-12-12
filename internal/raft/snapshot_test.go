@@ -115,6 +115,22 @@ func TestLostSnapshotChunkIsResentOnHeartbeat(t *testing.T) {
 	}
 }
 
+func TestDuplicateChunkAckSendsNothing(t *testing.T) {
+	r := newLeaderWithSnapshot(t)
+	step(t, r, Message{From: 2, Type: MsgAppResp, Term: r.term, Reject: true, Index: 6, ConflictIndex: 1})
+	ack := Message{From: 2, Type: MsgSnapResp, Term: r.term, Index: 5, Offset: 4}
+	if m := step(t, r, ack); len(m) != 1 || m[0].Offset != 4 {
+		t.Fatalf("first ack: %v", m)
+	}
+	if m := step(t, r, ack); len(m) != 0 {
+		t.Fatalf("a duplicate ack sent %v", m)
+	}
+	// A follower that lost its partial snapshot reports less: start over.
+	if m := step(t, r, Message{From: 2, Type: MsgSnapResp, Term: r.term, Index: 5, Offset: 0}); len(m) != 1 || m[0].Offset != 0 {
+		t.Fatalf("rewind: %v", m)
+	}
+}
+
 func snapChunk(meta SnapshotMeta, off uint64, data string, done bool) Message {
 	return Message{From: 2, Type: MsgSnap, Term: 2, SnapMeta: &meta, Offset: off, Chunk: []byte(data), Done: done}
 }

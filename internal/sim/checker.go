@@ -3,6 +3,7 @@ package sim
 import (
 	"fmt"
 	"hash/fnv"
+	"slices"
 
 	"github.com/surya-8143/raftscope/internal/raft"
 )
@@ -20,7 +21,11 @@ import (
 //     same index.
 //
 // It also checks that persisted terms never go back, that a vote is never
-// changed within a term, and that the commit index never decreases.
+// changed within a term, and that the commit index never decreases; and,
+// for membership changes (thesis §4.1), that a leader is a voter of its
+// own configuration, and that it appends a configuration change only once
+// every earlier change in its log has committed and it has committed an
+// entry of its own term.
 type checker struct {
 	c *Cluster
 
@@ -35,6 +40,10 @@ type checker struct {
 
 	// committed[i-1] describes the entry committed at index i.
 	committed []commitRec
+	// conf is the configuration as of the global commit frontier, and
+	// confChanges counts the changes committed after the bootstrap.
+	conf        raft.ConfState
+	confChanges int
 }
 
 type regEntry struct{ prevTerm, hash uint64 }
@@ -48,7 +57,11 @@ type commitRec struct {
 }
 
 func newChecker(c *Cluster) *checker {
-	return &checker{c: c, leaderOf: map[uint64]raft.NodeID{}, registry: map[[2]uint64]regEntry{}}
+	boot := raft.BootstrapEntry(c.initialVoters(), nil)
+	return &checker{c: c, leaderOf: map[uint64]raft.NodeID{},
+		registry:  map[[2]uint64]regEntry{{1, 1}: {hash: entryHash(boot)}},
+		committed: []commitRec{{term: 1, hash: entryHash(boot)}},
+		conf:      raft.ConfState{Voters: c.initialVoters()}}
 }
 
 func entryHash(e raft.Entry) uint64 {
@@ -76,6 +89,14 @@ func (k *checker) afterPersist(n *simNode, rd raft.Ready, prevHS raft.HardState,
 	if len(rd.Entries) > 0 && n.state == raft.StateLeader && rd.SoftState == nil && rd.Entries[0].Index <= prevLast {
 		k.fail("%v: leader overwrote its log at %d (last was %d)", n.id, rd.Entries[0].Index, prevLast)
 	}
+	if n.state == raft.StateLeader && (rd.SoftState == nil || rd.SoftState.State == raft.StateLeader) {
+		commit := max(n.lastCommit, rd.HardState.Commit)
+		for _, e := range rd.Entries {
+			if e.Type == raft.EntryConfChange {
+				k.onLeaderConfChange(n, e, commit)
+			}
+		}
+	}
 	for _, e := range rd.Entries {
 		key := [2]uint64{e.Index, e.Term}
 		re := regEntry{prevTerm: n.storage.term(e.Index - 1), hash: entryHash(e)}
@@ -102,6 +123,10 @@ func (k *checker) onLeader(n *simNode) {
 		return
 	}
 	k.leaderOf[term] = n.id
+	if cs := n.raft.Conf(); !slices.Contains(cs.Voters, n.id) {
+		k.fail("%v became leader of term %d but is not a voter of its configuration %+v", n.id, term, cs)
+		return
+	}
 	for i, rec := range k.committed {
 		index := uint64(i + 1)
 		if rec.commitTerm >= term || n.storage.compacted(index) && index < n.storage.snapIndex() {
@@ -135,6 +160,9 @@ func (k *checker) onCommit(n *simNode, commit uint64) {
 		switch {
 		case i == uint64(len(k.committed))+1:
 			k.committed = append(k.committed, rec)
+			if e.Type == raft.EntryConfChange {
+				k.onConfCommit(n, e)
+			}
 		case i <= uint64(len(k.committed)):
 			old := k.committed[i-1]
 			if old.term != rec.term || old.hash != rec.hash {
@@ -219,4 +247,42 @@ func (k *checker) onRead(n *simNode, rs raft.ReadState, r *simRead) {
 	default:
 		r.served, r.index = true, rs.Index
 	}
+}
+
+// onLeaderConfChange checks a configuration change a leader appended at
+// e.Index, when its commit index was commit.
+func (k *checker) onLeaderConfChange(n *simNode, e raft.Entry, commit uint64) {
+	if e.Index <= commit {
+		return
+	}
+	if t := n.storage.term(commit); t != n.term && commit < e.Index {
+		// The Ongaro fix: without an entry of its own term committed, the
+		// leader may not know the latest committed configuration.
+		k.fail("%v appended a configuration change at %d in term %d before committing an entry of its term (commit %d has term %d)",
+			n.id, e.Index, n.term, commit, t)
+		return
+	}
+	for i := commit + 1; i < e.Index; i++ {
+		if prev, ok := n.storage.entry(i); ok && prev.Type == raft.EntryConfChange {
+			k.fail("%v appended a configuration change at %d while the one at %d was uncommitted (commit %d)",
+				n.id, e.Index, i, commit)
+			return
+		}
+	}
+}
+
+// onConfCommit advances the committed configuration. A committed change
+// must apply to the configuration before it.
+func (k *checker) onConfCommit(n *simNode, e raft.Entry) {
+	cc, err := raft.UnmarshalConfChange(e.Data)
+	if err == nil {
+		var cs raft.ConfState
+		if cs, err = k.conf.Apply(cc); err == nil {
+			k.conf = cs
+			k.confChanges++
+			k.c.tracef("configuration %+v committed at %d", cs, e.Index)
+			return
+		}
+	}
+	k.fail("%v committed configuration change at %d that does not apply to %+v: %v", n.id, e.Index, k.conf, err)
 }

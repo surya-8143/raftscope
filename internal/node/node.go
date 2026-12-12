@@ -11,6 +11,13 @@
 //  3. restore a received snapshot and apply committed entries,
 //
 // then answers the clients whose writes or reads completed.
+//
+// A new cluster is bootstrapped by writing the same committed first entry
+// (raft.BootstrapEntry, carrying every initial server's address) on each
+// initial server. A server started with Join begins empty and is added by
+// the leader (Admin.AddNode): as a learner first, then as a voter once it
+// has caught up. Addresses of later members travel in the configuration
+// change entries and live in the state machine's address book.
 package node
 
 import (
@@ -27,8 +34,10 @@ import (
 
 	"google.golang.org/grpc"
 
+	adminv1 "github.com/surya-8143/raftscope/gen/admin/v1"
 	kvv1 "github.com/surya-8143/raftscope/gen/kv/v1"
 	raftv1 "github.com/surya-8143/raftscope/gen/raft/v1"
+	"github.com/surya-8143/raftscope/internal/events"
 	"github.com/surya-8143/raftscope/internal/kv"
 	"github.com/surya-8143/raftscope/internal/raft"
 	"github.com/surya-8143/raftscope/internal/storage"
@@ -39,15 +48,23 @@ import (
 const (
 	DefaultTickInterval  = 10 * time.Millisecond
 	DefaultSnapshotEvery = 10000
+	// MaxTimeDilation is the slowest the clock can be made to run.
+	MaxTimeDilation = 100
 )
 
 // Config configures a node.
 type Config struct {
 	ID raft.NodeID
-	// Peers maps every server of the cluster, this one included, to the
-	// address its gRPC server listens on.
+	// Peers maps servers, this one included, to the address their gRPC
+	// server listens on. For a new cluster it is the initial
+	// configuration. A joining server needs at least the current members.
 	Peers   map[raft.NodeID]string
 	DataDir string
+	// Join starts a server that is not in the initial configuration: it
+	// does not bootstrap and waits for the leader to add it. It matters
+	// only the first time DataDir is used. Starting a server meant to join
+	// without it would bootstrap a conflicting first entry.
+	Join bool
 
 	// TickInterval is the length of one logical clock tick.
 	TickInterval  time.Duration
@@ -61,6 +78,16 @@ type Config struct {
 	// MaxSessions bounds the client session table (kv.DefaultMaxSessions).
 	MaxSessions int
 
+	// PreVote and CheckQuorum turn on those election rules (they can be
+	// changed at runtime through Admin.SetConfig).
+	PreVote, CheckQuorum bool
+	// TimeDilation makes every tick last this many times longer (1 to
+	// MaxTimeDilation), to watch elections in slow motion.
+	TimeDilation int
+	// OnCrash, if set, is what Admin.Crash does (the CLI exits the
+	// process). Without it the node stops in-process.
+	OnCrash func()
+
 	// NoSync skips fsync. Only for tests: a crash can lose acknowledged
 	// writes.
 	NoSync bool
@@ -70,10 +97,20 @@ type Config struct {
 // Status describes a running node.
 type Status struct {
 	raft.Status
+	Addr               string
 	SnapshotIndex      uint64
 	Keys               int
 	SnapshotsTaken     int
 	SnapshotsInstalled int
+	TimeDilation       int
+	TickInterval       time.Duration
+	// Members is the address book.
+	Members         map[raft.NodeID]string
+	LinkRules       map[raft.NodeID]transport.LinkRule
+	MessagesDropped uint64
+	EventsDropped   uint64
+	// LogTail holds the last entries of the log (see StatusWithLog).
+	LogTail []raft.Entry
 }
 
 // Node is a running Raft server.
@@ -87,10 +124,11 @@ type Node struct {
 	trans *transport.Transport
 	srv   *grpc.Server
 
-	recvc   chan raft.Message
-	propc   chan *proposal
-	readc   chan *readRequest
-	statusc chan chan Status
+	recvc chan raft.Message
+	propc chan *proposal
+	readc chan *readRequest
+	ctlc  chan func() // run these in the driver loop
+	evs   *events.Emitter
 
 	stopOnce sync.Once
 	stopc    chan struct{}
@@ -102,6 +140,9 @@ type Node struct {
 	term atomic.Uint64
 
 	// The rest is owned by run.
+	ticker    *time.Ticker
+	dilation  int
+	hbFrom    map[raft.NodeID]bool // the last AppendEntries from a peer was a heartbeat
 	state     raft.StateType
 	applied   uint64
 	snapIndex uint64
@@ -115,6 +156,7 @@ type Node struct {
 
 type proposal struct {
 	data  []byte
+	cc    *raft.ConfChange // a membership change instead of a command
 	term  uint64
 	index uint64
 	done  chan writeResult // buffered: run never blocks on it
@@ -151,21 +193,25 @@ func Start(cfg Config, lis net.Listener) (*Node, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
+	cfg.TimeDilation = min(max(cfg.TimeDilation, 1), MaxTimeDilation)
 	if _, ok := cfg.Peers[cfg.ID]; !ok {
 		return nil, fmt.Errorf("node: %v is not in the peer list", cfg.ID)
 	}
 	n := &Node{
-		cfg:     cfg,
-		log:     cfg.Logger.With("node", cfg.ID.String()),
-		addr:    cfg.Peers[cfg.ID],
-		recvc:   make(chan raft.Message, 1024),
-		propc:   make(chan *proposal, 1024),
-		readc:   make(chan *readRequest, 1024),
-		statusc: make(chan chan Status),
-		stopc:   make(chan struct{}),
-		done:    make(chan struct{}),
-		waiters: map[uint64]*proposal{},
-		reads:   map[uint64]*readRequest{},
+		cfg:      cfg,
+		log:      cfg.Logger.With("node", cfg.ID.String()),
+		addr:     cfg.Peers[cfg.ID],
+		recvc:    make(chan raft.Message, 1024),
+		propc:    make(chan *proposal, 1024),
+		readc:    make(chan *readRequest, 1024),
+		ctlc:     make(chan func(), 64),
+		evs:      events.NewEmitter(cfg.ID),
+		stopc:    make(chan struct{}),
+		done:     make(chan struct{}),
+		waiters:  map[uint64]*proposal{},
+		reads:    map[uint64]*readRequest{},
+		dilation: cfg.TimeDilation,
+		hbFrom:   map[raft.NodeID]bool{},
 	}
 
 	store, st, err := storage.Open(cfg.DataDir, storage.Options{NoSync: cfg.NoSync})
@@ -173,6 +219,23 @@ func Start(cfg Config, lis net.Listener) (*Node, error) {
 		return nil, fmt.Errorf("node: open storage: %w", err)
 	}
 	n.store = store
+	peers := make([]raft.NodeID, 0, len(cfg.Peers))
+	for id := range cfg.Peers {
+		peers = append(peers, id)
+	}
+	slices.Sort(peers)
+	fresh := st.HardState.IsEmpty() && st.Snapshot == nil && len(st.Entries) == 0
+	if fresh && !cfg.Join {
+		// A new cluster: every initial server writes the same committed
+		// first entry, which names the voters and their addresses.
+		boot := raft.BootstrapEntry(peers, kv.EncodeAddresses(cfg.Peers))
+		if err := store.Save(raft.BootstrapHardState, nil, []raft.Entry{boot}); err != nil {
+			store.Close()
+			return nil, fmt.Errorf("node: bootstrap: %w", err)
+		}
+		st.HardState, st.Entries = raft.BootstrapHardState, []raft.Entry{boot}
+		n.log.Info("bootstrapped a new cluster", "voters", fmt.Sprint(peers))
+	}
 	n.sm = kv.NewStateMachine(cfg.MaxSessions)
 	if st.Snapshot != nil {
 		if err := n.sm.Restore(st.Snapshot.Data); err != nil {
@@ -181,14 +244,16 @@ func Start(cfg Config, lis net.Listener) (*Node, error) {
 		}
 		n.applied, n.snapIndex = st.Snapshot.Meta.Index, st.Snapshot.Meta.Index
 	}
-	peers := make([]raft.NodeID, 0, len(cfg.Peers))
-	for id := range cfg.Peers {
-		peers = append(peers, id)
+	corePeers := peers
+	if cfg.Join {
+		// Not a member yet: the configuration comes from the leader.
+		corePeers = nil
 	}
-	slices.Sort(peers)
 	n.core, err = raft.New(raft.Config{
 		ID:                cfg.ID,
-		Peers:             peers,
+		Peers:             corePeers,
+		PreVote:           cfg.PreVote,
+		CheckQuorum:       cfg.CheckQuorum,
 		ElectionTick:      cfg.ElectionTick,
 		HeartbeatTick:     cfg.HeartbeatTick,
 		HardState:         st.HardState,
@@ -210,15 +275,85 @@ func Start(cfg Config, lis net.Listener) (*Node, error) {
 		store.Close()
 		return nil, err
 	}
+	n.trans.OnDrop(n.onDrop)
+	// Members known from the snapshot, and any added in the log.
+	for id, addr := range n.sm.Members() {
+		n.addPeer(id, addr)
+	}
+	for _, e := range st.Entries {
+		n.learnAddress(e)
+	}
 	n.srv = grpc.NewServer(grpc.MaxRecvMsgSize(transport.MaxMsgSize), grpc.MaxSendMsgSize(transport.MaxMsgSize))
 	raftv1.RegisterRaftPeerServiceServer(n.srv, n.trans.Server())
 	kvv1.RegisterKVServiceServer(n.srv, kv.NewService(n))
+	adminv1.RegisterAdminServiceServer(n.srv, &admin{n: n})
 	go n.srv.Serve(lis)
 
 	n.log.Info("node started", "addr", n.addr, "term", st.HardState.Term, "commit", st.HardState.Commit,
-		"snapshot", n.snapIndex, "entries", len(st.Entries))
+		"snapshot", n.snapIndex, "entries", len(st.Entries), "join", cfg.Join && fresh)
+	n.evs.Emit(events.Event{Type: events.NodeStart, Term: st.HardState.Term, Commit: st.HardState.Commit, Index: n.snapIndex})
 	go n.run()
 	return n, nil
+}
+
+// Events returns the node's event emitter.
+func (n *Node) Events() *events.Emitter { return n.evs }
+
+// addPeer makes the transport reach a server.
+func (n *Node) addPeer(id raft.NodeID, addr string) {
+	if id == n.cfg.ID || addr == "" {
+		return
+	}
+	if err := n.trans.AddPeer(id, addr); err != nil {
+		n.log.Warn("cannot reach new member", "peer", id.String(), "addr", addr, "err", err)
+	}
+}
+
+// learnAddress picks up the addresses a configuration change entry
+// carries, as soon as the entry is in the log: the leader must reach a new
+// learner before the change commits.
+func (n *Node) learnAddress(e raft.Entry) {
+	if e.Type != raft.EntryConfChange {
+		return
+	}
+	cc, err := raft.UnmarshalConfChange(e.Data)
+	if err != nil || len(cc.Context) == 0 {
+		return
+	}
+	switch cc.Type {
+	case raft.ConfAddLearner:
+		n.addPeer(cc.NodeID, string(cc.Context))
+	case raft.ConfBootstrap:
+		if addrs, err := kv.DecodeAddresses(cc.Context); err == nil {
+			for id, addr := range addrs {
+				n.addPeer(id, addr)
+			}
+		}
+	}
+}
+
+// exec runs f in the driver loop and waits for it. If it returns an
+// error, f may run later or never: callers must take results from f only
+// after a nil error (or through a buffered channel).
+func (n *Node) exec(ctx context.Context, f func()) error {
+	done := make(chan struct{})
+	select {
+	case n.ctlc <- func() { f(); close(done) }:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-n.stopc:
+		return kv.ErrStopped
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-n.stopc:
+		// The loop is gone (or finishing f): don't wait for shutdown,
+		// which waits for the gRPC handlers that may be calling us.
+		return kv.ErrStopped
+	}
 }
 
 // ID returns the node's ID.
@@ -247,6 +382,17 @@ func (n *Node) Stop() {
 	<-n.done
 }
 
+// crash is Admin.Crash: the node stops at once.
+func (n *Node) crash() {
+	n.evs.Emit(events.Event{Type: events.Crash, Term: n.term.Load()})
+	n.log.Warn("crashing on request")
+	if n.cfg.OnCrash != nil {
+		n.cfg.OnCrash()
+		return
+	}
+	n.stopOnce.Do(func() { close(n.stopc) })
+}
+
 // deliver hands a message from a peer to run; it blocks (applying
 // backpressure to that peer's stream) while run is busy.
 func (n *Node) deliver(m raft.Message) {
@@ -259,12 +405,28 @@ func (n *Node) deliver(m raft.Message) {
 // Leader implements kv.Backend.
 func (n *Node) Leader() (raft.NodeID, string) {
 	id := raft.NodeID(n.lead.Load())
-	return id, n.cfg.Peers[id]
+	if addr, ok := n.cfg.Peers[id]; ok {
+		return id, addr
+	}
+	// A member added after this node started: its address came from the
+	// configuration change.
+	return id, n.trans.Addr(id)
 }
 
 // Write implements kv.Backend.
-func (n *Node) Write(ctx context.Context, cmd []byte) (kv.Result, kv.Header, error) {
-	p := &proposal{data: cmd, done: make(chan writeResult, 1)}
+func (n *Node) Write(ctx context.Context, cmd []byte) (res kv.Result, hdr kv.Header, err error) {
+	if n.evs.Subscribed() {
+		what := kv.DescribeCommand(cmd)
+		n.evs.Emit(events.Event{Type: events.ClientRequest, Detail: what})
+		defer func() {
+			n.evs.Emit(events.Event{Type: events.ClientResponse, Detail: what, Index: hdr.Index, Term: hdr.Term, Reject: err != nil})
+		}()
+	}
+	return n.write(ctx, &proposal{data: cmd, done: make(chan writeResult, 1)})
+}
+
+// write submits a proposal and waits for its outcome.
+func (n *Node) write(ctx context.Context, p *proposal) (kv.Result, kv.Header, error) {
 	select {
 	case n.propc <- p:
 	case <-ctx.Done():
@@ -283,7 +445,17 @@ func (n *Node) Write(ctx context.Context, cmd []byte) (kv.Result, kv.Header, err
 }
 
 // Read implements kv.Backend.
-func (n *Node) Read(ctx context.Context, linearizable bool, fn func(*kv.StateMachine)) (kv.Header, error) {
+func (n *Node) Read(ctx context.Context, linearizable bool, fn func(*kv.StateMachine)) (hdr kv.Header, err error) {
+	if n.evs.Subscribed() {
+		what := "stale read"
+		if linearizable {
+			what = "linearizable read"
+		}
+		n.evs.Emit(events.Event{Type: events.ClientRequest, Detail: what})
+		defer func() {
+			n.evs.Emit(events.Event{Type: events.ClientResponse, Detail: what, Index: hdr.Index, Term: hdr.Term, Reject: err != nil})
+		}()
+	}
 	rr := &readRequest{linearizable: linearizable, fn: fn, done: make(chan readResult, 1)}
 	select {
 	case n.readc <- rr:
@@ -303,23 +475,28 @@ func (n *Node) Read(ctx context.Context, linearizable bool, fn func(*kv.StateMac
 }
 
 // Status returns the node's current status.
-func (n *Node) Status() (Status, error) {
+func (n *Node) Status() (Status, error) { return n.StatusWithLog(0) }
+
+// StatusWithLog returns the node's status with up to tail of the last log
+// entries.
+func (n *Node) StatusWithLog(tail int) (Status, error) {
 	ch := make(chan Status, 1)
-	select {
-	case n.statusc <- ch:
-		return <-ch, nil
-	case <-n.done:
-		return Status{}, kv.ErrStopped
+	if err := n.exec(context.Background(), func() { ch <- n.status(tail) }); err != nil {
+		return Status{}, err
 	}
+	return <-ch, nil
 }
+
+// tick returns the current length of a tick.
+func (n *Node) tick() time.Duration { return n.cfg.TickInterval * time.Duration(n.dilation) }
 
 func (n *Node) run() {
 	defer n.shutdown()
-	ticker := time.NewTicker(n.cfg.TickInterval)
-	defer ticker.Stop()
+	n.ticker = time.NewTicker(n.tick())
+	defer n.ticker.Stop()
 	for {
 		select {
-		case <-ticker.C:
+		case <-n.ticker.C:
 			n.core.Tick()
 		case m := <-n.recvc:
 			n.step(m)
@@ -327,8 +504,8 @@ func (n *Node) run() {
 			n.propose(p)
 		case rr := <-n.readc:
 			n.read(rr)
-		case ch := <-n.statusc:
-			ch <- n.status()
+		case f := <-n.ctlc:
+			f()
 		case <-n.stopc:
 			return
 		}
@@ -343,6 +520,8 @@ func (n *Node) run() {
 				n.propose(p)
 			case rr := <-n.readc:
 				n.read(rr)
+			case f := <-n.ctlc:
+				f()
 			default:
 				break drain
 			}
@@ -358,16 +537,28 @@ func (n *Node) run() {
 }
 
 func (n *Node) step(m raft.Message) {
+	if m.Type == raft.MsgApp {
+		n.hbFrom[m.From] = m.IsHeartbeat()
+	}
 	if err := n.core.Step(m); err != nil {
 		n.log.Debug("dropped message", "msg", m.String(), "err", err)
 	}
 }
 
 func (n *Node) propose(p *proposal) {
-	index, term, err := n.core.Propose(p.data)
+	var index, term uint64
+	var err error
+	if p.cc != nil {
+		index, term, err = n.core.ProposeConfChange(*p.cc)
+	} else {
+		index, term, err = n.core.Propose(p.data)
+	}
 	if err != nil {
-		if errors.Is(err, raft.ErrNotLeader) {
+		switch {
+		case errors.Is(err, raft.ErrNotLeader):
 			err = kv.ErrNotLeader
+		case errors.Is(err, raft.ErrTransferring):
+			err = kv.ErrBusy
 		}
 		p.done <- writeResult{err: err}
 		return
@@ -397,6 +588,9 @@ func (n *Node) read(rr *readRequest) {
 }
 
 func (n *Node) handleReady(rd raft.Ready) error {
+	if n.evs.Subscribed() {
+		n.emitReady(rd)
+	}
 	if ss := rd.SoftState; ss != nil {
 		if ss.State != n.state || raft.NodeID(n.lead.Load()) != ss.Lead {
 			n.log.Info("role changed", "role", ss.State.String(), "term", n.core.CurrentTerm(), "leader", ss.Lead.String())
@@ -412,6 +606,9 @@ func (n *Node) handleReady(rd raft.Ready) error {
 	if err := n.store.Save(rd.HardState, rd.Snapshot, rd.Entries); err != nil {
 		return fmt.Errorf("persist: %w", err)
 	}
+	for _, e := range rd.Entries {
+		n.learnAddress(e)
+	}
 	// 2. Send.
 	n.trans.Send(rd.Messages)
 	// 3. Apply.
@@ -421,6 +618,9 @@ func (n *Node) handleReady(rd raft.Ready) error {
 		}
 		n.applied, n.snapIndex = s.Meta.Index, s.Meta.Index
 		n.snapsGot++
+		for id, addr := range n.sm.Members() {
+			n.addPeer(id, addr)
+		}
 		n.log.Info("installed snapshot from leader", "index", s.Meta.Index, "term", s.Meta.Term, "bytes", len(s.Data))
 		// Writes covered by the snapshot executed (or not) elsewhere; the
 		// result is in the session table, where a retry will find it.
@@ -433,7 +633,11 @@ func (n *Node) handleReady(rd raft.Ready) error {
 	}
 	for _, e := range rd.CommittedEntries {
 		var res kv.Result
-		if e.Type == raft.EntryNormal && e.Data != nil {
+		switch {
+		case e.Type == raft.EntryConfChange:
+			n.applyConfChange(e)
+			res.Index = e.Index
+		case e.Data != nil:
 			res = n.sm.Apply(e.Index, e.Data)
 		}
 		n.applied = e.Index
@@ -461,6 +665,32 @@ func (n *Node) handleReady(rd raft.Ready) error {
 		return err
 	}
 	return nil
+}
+
+// applyConfChange applies a committed configuration change to the
+// address book, and stops sending to a removed server that was not in the
+// static peer list.
+func (n *Node) applyConfChange(e raft.Entry) {
+	cc, err := raft.UnmarshalConfChange(e.Data)
+	if err != nil {
+		n.log.Error("bad configuration change in the log", "index", e.Index, "err", err)
+		return
+	}
+	if err := n.sm.ApplyConfChange(cc); err != nil {
+		n.log.Error("bad configuration change in the log", "index", e.Index, "err", err)
+		return
+	}
+	switch cc.Type {
+	case raft.ConfRemoveNode:
+		if _, static := n.cfg.Peers[cc.NodeID]; !static && cc.NodeID != n.cfg.ID {
+			n.trans.RemovePeer(cc.NodeID)
+		}
+	case raft.ConfBootstrap:
+	default:
+		n.learnAddress(e)
+	}
+	n.log.Info("configuration changed", "change", cc.Type.String(), "peer", cc.NodeID.String(), "index", e.Index,
+		"voters", fmt.Sprint(n.core.Conf().Voters), "learners", fmt.Sprint(n.core.Conf().Learners))
 }
 
 // serveReads answers confirmed reads whose index has been applied, and
@@ -511,14 +741,31 @@ func (n *Node) maybeSnapshot() error {
 	return nil
 }
 
-func (n *Node) status() Status {
-	return Status{
+func (n *Node) status(tail int) Status {
+	s := Status{
 		Status:             n.core.Status(),
+		Addr:               n.addr,
 		SnapshotIndex:      n.snapIndex,
 		Keys:               n.sm.Len(),
 		SnapshotsTaken:     n.snapsTook,
 		SnapshotsInstalled: n.snapsGot,
+		TimeDilation:       n.dilation,
+		TickInterval:       n.cfg.TickInterval,
+		Members:            n.sm.Members(),
+		LinkRules:          n.trans.Rules(),
+		EventsDropped:      n.evs.Dropped(),
 	}
+	for _, d := range n.trans.Dropped() {
+		s.MessagesDropped += d
+	}
+	if tail > 0 {
+		last := n.core.LastIndex()
+		lo := max(s.FirstIndex, last-min(last, uint64(tail))+1)
+		if ents, err := n.core.Entries(lo, last+1); err == nil {
+			s.LogTail = ents
+		}
+	}
+	return s
 }
 
 // shutdown runs when run returns: it fails everything still waiting and

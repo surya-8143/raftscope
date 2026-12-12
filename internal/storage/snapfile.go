@@ -14,16 +14,18 @@ import (
 
 // A snapshot file holds one state machine snapshot:
 //
-//	magic "RSSN" | version u8 | index u64 | term u64 | voters u32 |
-//	voter ids u64... | data length u64 | data | crc32c u32
+//	magic "RSSN" | version u8 | index u64 | term u64 |
+//	voters u32 | voter ids u64... | learners u32 | learner ids u64... |
+//	data length u64 | data | crc32c u32
 //
+// Version 1 files, written before learners existed, have no learner list.
 // It is written to a temporary file, fsynced and renamed into place, so a
 // snapshot file that exists is always complete.
 const (
 	snapDir     = "snap"
 	snapExt     = ".snap"
 	snapMagic   = "RSSN"
-	snapVersion = 1
+	snapVersion = 2
 )
 
 func snapName(index uint64) string { return fmt.Sprintf("%020d%s", index, snapExt) }
@@ -36,20 +38,43 @@ func parseSnapName(name string) (uint64, bool) {
 	return idx, err == nil
 }
 
+func appendIDs(b []byte, ids []raft.NodeID) []byte {
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(ids)))
+	for _, id := range ids {
+		b = binary.LittleEndian.AppendUint64(b, uint64(id))
+	}
+	return b
+}
+
 func encodeSnapshot(snap raft.Snapshot) []byte {
 	m := snap.Meta
-	b := make([]byte, 0, 4+1+8+8+4+8*len(m.Voters)+8+len(snap.Data)+4)
+	b := make([]byte, 0, 4+1+8+8+4+8*len(m.Voters)+4+8*len(m.Learners)+8+len(snap.Data)+4)
 	b = append(b, snapMagic...)
 	b = append(b, snapVersion)
 	b = binary.LittleEndian.AppendUint64(b, m.Index)
 	b = binary.LittleEndian.AppendUint64(b, m.Term)
-	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.Voters)))
-	for _, v := range m.Voters {
-		b = binary.LittleEndian.AppendUint64(b, uint64(v))
-	}
+	b = appendIDs(b, m.Voters)
+	b = appendIDs(b, m.Learners)
 	b = binary.LittleEndian.AppendUint64(b, uint64(len(snap.Data)))
 	b = append(b, snap.Data...)
 	return binary.LittleEndian.AppendUint32(b, crc32.Checksum(b, crcTable))
+}
+
+// readIDs decodes a list written by appendIDs, returning the rest of p.
+func readIDs(p []byte) ([]raft.NodeID, []byte, bool) {
+	if len(p) < 4 {
+		return nil, nil, false
+	}
+	n := uint64(binary.LittleEndian.Uint32(p))
+	p = p[4:]
+	if uint64(len(p)) < 8*n {
+		return nil, nil, false
+	}
+	var ids []raft.NodeID
+	for i := uint64(0); i < n; i++ {
+		ids = append(ids, raft.NodeID(binary.LittleEndian.Uint64(p[8*i:])))
+	}
+	return ids, p[8*n:], true
 }
 
 func decodeSnapshot(b []byte) (raft.Snapshot, error) {
@@ -63,22 +88,26 @@ func decodeSnapshot(b []byte) (raft.Snapshot, error) {
 	if crc32.Checksum(body, crcTable) != sum {
 		return bad("checksum mismatch")
 	}
-	if body[4] != snapVersion {
-		return bad(fmt.Sprintf("version %d", body[4]))
+	version := body[4]
+	if version != 1 && version != snapVersion {
+		return bad(fmt.Sprintf("version %d", version))
 	}
 	p := body[5:]
 	var snap raft.Snapshot
 	snap.Meta.Index = binary.LittleEndian.Uint64(p[0:8])
 	snap.Meta.Term = binary.LittleEndian.Uint64(p[8:16])
-	nv := uint64(binary.LittleEndian.Uint32(p[16:20]))
-	p = p[20:]
-	if uint64(len(p)) < 8*nv+8 {
+	var ok bool
+	if snap.Meta.Voters, p, ok = readIDs(p[16:]); !ok {
 		return bad("truncated voter list")
 	}
-	for i := uint64(0); i < nv; i++ {
-		snap.Meta.Voters = append(snap.Meta.Voters, raft.NodeID(binary.LittleEndian.Uint64(p[8*i:])))
+	if version >= 2 {
+		if snap.Meta.Learners, p, ok = readIDs(p); !ok {
+			return bad("truncated learner list")
+		}
 	}
-	p = p[8*nv:]
+	if len(p) < 8 {
+		return bad("truncated data length")
+	}
 	n := binary.LittleEndian.Uint64(p[0:8])
 	p = p[8:]
 	if uint64(len(p)) != n {

@@ -26,6 +26,7 @@ func toProto(m raft.Message) *raftv1.Message {
 		Offset:        m.Offset,
 		Chunk:         m.Chunk,
 		Done:          m.Done,
+		Force:         m.Force,
 	}
 	if len(m.Entries) > 0 {
 		pm.Entries = make([]*raftv1.Entry, len(m.Entries))
@@ -34,10 +35,7 @@ func toProto(m raft.Message) *raftv1.Message {
 		}
 	}
 	if s := m.SnapMeta; s != nil {
-		pm.SnapMeta = &raftv1.SnapshotMeta{Index: s.Index, Term: s.Term, Voters: make([]uint64, len(s.Voters))}
-		for i, v := range s.Voters {
-			pm.SnapMeta.Voters[i] = uint64(v)
-		}
+		pm.SnapMeta = &raftv1.SnapshotMeta{Index: s.Index, Term: s.Term, Voters: idsToProto(s.Voters), Learners: idsToProto(s.Learners)}
 	}
 	return pm
 }
@@ -61,6 +59,7 @@ func fromProto(pm *raftv1.Message) (raft.Message, error) {
 		Offset:        pm.Offset,
 		Chunk:         pm.Chunk,
 		Done:          pm.Done,
+		Force:         pm.Force,
 	}
 	if len(pm.Entries) > 0 {
 		m.Entries = make([]raft.Entry, len(pm.Entries))
@@ -72,10 +71,29 @@ func fromProto(pm *raftv1.Message) (raft.Message, error) {
 		}
 	}
 	if s := pm.SnapMeta; s != nil {
-		m.SnapMeta = &raft.SnapshotMeta{Index: s.Index, Term: s.Term, Voters: make([]raft.NodeID, len(s.Voters))}
-		for i, v := range s.Voters {
-			m.SnapMeta.Voters[i] = raft.NodeID(v)
-		}
+		m.SnapMeta = &raft.SnapshotMeta{Index: s.Index, Term: s.Term, Voters: idsFromProto(s.Voters), Learners: idsFromProto(s.Learners)}
 	}
 	return m, nil
+}
+
+func idsToProto(ids []raft.NodeID) []uint64 {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]uint64, len(ids))
+	for i, id := range ids {
+		out[i] = uint64(id)
+	}
+	return out
+}
+
+func idsFromProto(ids []uint64) []raft.NodeID {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]raft.NodeID, len(ids))
+	for i, id := range ids {
+		out[i] = raft.NodeID(id)
+	}
+	return out
 }

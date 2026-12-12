@@ -1,7 +1,9 @@
 package storage
 
 import (
+	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,12 +13,13 @@ import (
 )
 
 func snapshot(index, term uint64, data string) raft.Snapshot {
-	return raft.Snapshot{Meta: raft.SnapshotMeta{Index: index, Term: term, Voters: []raft.NodeID{1, 2, 3}}, Data: []byte(data)}
+	return raft.Snapshot{Meta: raft.SnapshotMeta{Index: index, Term: term, Voters: []raft.NodeID{1, 2, 3}, Learners: []raft.NodeID{7}}, Data: []byte(data)}
 }
 
 func sameSnapshot(a *raft.Snapshot, b raft.Snapshot) bool {
 	return a != nil && a.Meta.Index == b.Meta.Index && a.Meta.Term == b.Meta.Term &&
-		slices.Equal(a.Meta.Voters, b.Meta.Voters) && string(a.Data) == string(b.Data)
+		slices.Equal(a.Meta.Voters, b.Meta.Voters) && slices.Equal(a.Meta.Learners, b.Meta.Learners) &&
+		string(a.Data) == string(b.Data)
 }
 
 func entries(lo, hi, term uint64) []raft.Entry {
@@ -292,5 +295,32 @@ func TestSnapshotSuffixMustFollowIt(t *testing.T) {
 	save(t, s, raft.HardState{Term: 1, Commit: 5}, entries(1, 8, 1)...)
 	if err := s.SaveSnapshot(snapshot(5, 1, "s"), entries(7, 8, 1)); err == nil {
 		t.Fatal("a suffix with a gap after the snapshot must be refused")
+	}
+}
+
+func TestSnapshotFileEncoding(t *testing.T) {
+	for _, snap := range []raft.Snapshot{
+		snapshot(10, 3, "state"),
+		{Meta: raft.SnapshotMeta{Index: 1, Term: 1, Voters: []raft.NodeID{4}}},
+	} {
+		got, err := decodeSnapshot(encodeSnapshot(snap))
+		if err != nil || !sameSnapshot(&got, snap) {
+			t.Fatalf("round trip of %+v: got %+v, %v", snap.Meta, got.Meta, err)
+		}
+	}
+
+	// A version 1 file (no learner list) still reads.
+	v1 := []byte(snapMagic)
+	v1 = append(v1, 1)
+	v1 = binary.LittleEndian.AppendUint64(v1, 10)
+	v1 = binary.LittleEndian.AppendUint64(v1, 3)
+	v1 = appendIDs(v1, []raft.NodeID{1, 2, 3})
+	v1 = binary.LittleEndian.AppendUint64(v1, 5)
+	v1 = append(v1, "state"...)
+	v1 = binary.LittleEndian.AppendUint32(v1, crc32.Checksum(v1, crcTable))
+	got, err := decodeSnapshot(v1)
+	if err != nil || got.Meta.Index != 10 || !slices.Equal(got.Meta.Voters, []raft.NodeID{1, 2, 3}) ||
+		got.Meta.Learners != nil || string(got.Data) != "state" {
+		t.Fatalf("version 1 file: got %+v, %v", got, err)
 	}
 }

@@ -48,6 +48,21 @@ func (c *Cluster) CheckOneLeader() (raft.NodeID, error) {
 	return raft.None, errors.New("expected one leader, got none")
 }
 
+// Leader returns the running, connected node that leads the highest term,
+// or None.
+func (c *Cluster) Leader() raft.NodeID {
+	lead, term := raft.None, uint64(0)
+	for _, n := range c.nodes {
+		if n.raft == nil || n.disconnected {
+			continue
+		}
+		if s := n.raft.Status(); s.State == raft.StateLeader && s.Term >= term {
+			lead, term = n.id, s.Term
+		}
+	}
+	return lead
+}
+
 // CheckNoLeader fails if any connected, running node believes it leads.
 func (c *Cluster) CheckNoLeader() error {
 	for _, n := range c.nodes {
@@ -174,4 +189,22 @@ func (c *Cluster) Wait(index uint64, n int, startTerm uint64) ([]byte, error) {
 		return nil, fmt.Errorf("only %d nodes applied index %d, wanted %d", nd, index, n)
 	}
 	return data, nil
+}
+
+// describe summarizes the nodes ids, for failure messages.
+func (c *Cluster) describe(ids []raft.NodeID) string {
+	out := fmt.Sprintf("\n  committed configuration %+v", c.CommittedConf())
+	for _, id := range ids {
+		s, up := c.Status(id)
+		if !up {
+			out += fmt.Sprintf("\n  %v: down", id)
+			continue
+		}
+		out += fmt.Sprintf("\n  %v: %v term %d lead %v commit %d applied %d last %d conf %+v transferee %v prevote %v checkquorum %v",
+			id, s.State, s.Term, s.Lead, s.Commit, c.AppliedIndex(id), s.LastIndex, s.Conf, s.LeadTransferee, s.PreVote, s.CheckQuorum)
+		for _, p := range s.Progress {
+			out += fmt.Sprintf("\n      progress %v: match %d next %d %v inflight %d learner %v", p.ID, p.Match, p.Next, p.State, p.Inflight, p.Learner)
+		}
+	}
+	return out
 }

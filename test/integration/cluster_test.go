@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"testing"
@@ -65,7 +66,7 @@ func newCluster(t *testing.T, n int, tune func(*node.Config)) *cluster {
 
 func (c *cluster) startOn(id raft.NodeID, lis net.Listener) {
 	c.t.Helper()
-	cfg := node.Config{ID: id, Peers: c.peers, DataDir: c.dirs[id], NoSync: true, Logger: logger()}
+	cfg := node.Config{ID: id, Peers: maps.Clone(c.peers), DataDir: c.dirs[id], NoSync: true, Logger: logger()}
 	if c.tune != nil {
 		c.tune(&cfg)
 	}

@@ -1,0 +1,258 @@
+syntax = "proto3";
+
+package admin.v1;
+
+// AdminService observes and controls one node: its status and event
+// stream, fault injection on its links, runtime settings, leadership
+// transfer and membership changes. The gateway talks to every node
+// through it.
+//
+// Calls that only a leader can serve (TransferLeadership, AddNode,
+// RemoveNode) fail with FAILED_PRECONDITION and a kv.v1.NotLeader detail
+// naming the leader, as the KV service does.
+service AdminService {
+  // GetStatus returns the node's current state.
+  rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
+  // StreamEvents sends the node's events as they happen, in batches,
+  // until the client cancels. A slow client misses events; the gap is
+  // reported by an EVENT_TYPE_OVERFLOW event.
+  rpc StreamEvents(StreamEventsRequest) returns (stream StreamEventsResponse);
+  // SetLinkRules replaces every fault-injection rule of this node's links.
+  // An empty list heals them all.
+  rpc SetLinkRules(SetLinkRulesRequest) returns (SetLinkRulesResponse);
+  // SetConfig changes runtime settings; unset fields are left alone.
+  rpc SetConfig(SetConfigRequest) returns (SetConfigResponse);
+  // TransferLeadership hands leadership to another voter and waits until
+  // it leads (or the call's deadline passes).
+  rpc TransferLeadership(TransferLeadershipRequest) returns (TransferLeadershipResponse);
+  // AddNode adds a server: as a learner first, which receives the log
+  // without voting; once it has caught up, it is promoted to voter.
+  rpc AddNode(AddNodeRequest) returns (AddNodeResponse);
+  // RemoveNode removes a voter or learner and waits until that commits.
+  rpc RemoveNode(RemoveNodeRequest) returns (RemoveNodeResponse);
+  // Crash stops the node at once, as if its process were killed.
+  rpc Crash(CrashRequest) returns (CrashResponse);
+}
+
+enum Role {
+  ROLE_UNSPECIFIED = 0;
+  ROLE_FOLLOWER = 1;
+  ROLE_CANDIDATE = 2;
+  ROLE_LEADER = 3;
+  ROLE_PRE_CANDIDATE = 4;
+}
+
+enum ProgressState {
+  PROGRESS_STATE_UNSPECIFIED = 0;
+  PROGRESS_STATE_PROBE = 1;
+  PROGRESS_STATE_REPLICATE = 2;
+  PROGRESS_STATE_SNAPSHOT = 3;
+}
+
+// PeerProgress is the leader's view of one member.
+message PeerProgress {
+  uint64 id = 1;
+  uint64 match = 2;
+  uint64 next = 3;
+  ProgressState state = 4;
+  uint32 inflight = 5;
+  bool learner = 6;
+  // recent_active: the member answered since the last CheckQuorum round.
+  bool recent_active = 7;
+  // A snapshot transfer in progress: its index and bytes sent so far.
+  uint64 pending_snapshot = 8;
+  uint64 snapshot_sent = 9;
+}
+
+// LogEntry summarizes one entry of the log tail.
+message LogEntry {
+  uint64 index = 1;
+  uint64 term = 2;
+  // conf: a configuration change; summary describes the entry.
+  bool conf = 3;
+  string summary = 4;
+}
+
+// LinkRule makes this node's link to one peer misbehave. All fields zero
+// is a healthy link.
+message LinkRule {
+  uint64 peer = 1;
+  // block drops everything sent to the peer, block_in everything
+  // received from it; both cut the link, one is a one-way failure.
+  bool block = 2;
+  bool block_in = 3;
+  double drop_percent = 4;
+  double duplicate_percent = 5;
+  // Each sent message waits delay_ms plus a random part up to jitter_ms.
+  uint32 delay_ms = 6;
+  uint32 jitter_ms = 7;
+  // reorder_percent of messages are held back longer so that later ones
+  // overtake them.
+  double reorder_percent = 8;
+}
+
+message NodeStatus {
+  uint64 id = 1;
+  string addr = 2;
+  Role role = 3;
+  uint64 term = 4;
+  uint64 vote = 5;
+  uint64 leader = 6;
+  uint64 commit = 7;
+  uint64 applied = 8;
+  uint64 first_index = 9;
+  uint64 last_index = 10;
+  uint64 last_term = 11;
+  uint64 snapshot_index = 12;
+  // The configuration in effect (uncommitted changes included).
+  repeated uint64 voters = 13;
+  repeated uint64 learners = 14;
+  bool pre_vote = 15;
+  bool check_quorum = 16;
+  uint64 lead_transferee = 17;
+  uint32 time_dilation = 18;
+  // Election and heartbeat timers, in ticks.
+  uint32 election_elapsed = 19;
+  uint32 election_timeout = 20;
+  uint32 heartbeat_elapsed = 21;
+  // On the leader, one entry per member.
+  repeated PeerProgress progress = 22;
+  // The last entries of the log, oldest first.
+  repeated LogEntry log_tail = 23;
+  uint64 keys = 24;
+  uint64 snapshots_taken = 25;
+  uint64 snapshots_installed = 26;
+  uint64 events_dropped = 27;
+  uint64 messages_dropped = 28;
+  // The address book: every member's gRPC address.
+  map<uint64, string> members = 29;
+  repeated LinkRule link_rules = 30;
+  // The length of one tick at normal speed, in microseconds.
+  uint32 tick_micros = 31;
+}
+
+message GetStatusRequest {
+  // How many log entries to include in log_tail (default 16, at most 256).
+  uint32 log_tail = 1;
+}
+
+message GetStatusResponse {
+  NodeStatus status = 1;
+}
+
+// EventType mirrors internal/events.Type.
+enum EventType {
+  EVENT_TYPE_UNSPECIFIED = 0;
+  EVENT_TYPE_STATE_CHANGE = 1;
+  EVENT_TYPE_TERM_CHANGE = 2;
+  EVENT_TYPE_ELECTION_START = 3;
+  EVENT_TYPE_VOTE_REQUEST = 4;
+  EVENT_TYPE_VOTE_RESPONSE = 5;
+  EVENT_TYPE_VOTE_GRANTED = 6;
+  EVENT_TYPE_APPEND_SENT = 7;
+  EVENT_TYPE_APPEND_RESPONSE = 8;
+  EVENT_TYPE_HEARTBEAT = 9;
+  EVENT_TYPE_HEARTBEAT_RESPONSE = 10;
+  EVENT_TYPE_SNAPSHOT_SENT = 11;
+  EVENT_TYPE_TIMEOUT_NOW = 12;
+  EVENT_TYPE_COMMIT_ADVANCE = 13;
+  EVENT_TYPE_APPLY = 14;
+  EVENT_TYPE_LOG_TRUNCATE = 15;
+  EVENT_TYPE_SNAPSHOT_TAKEN = 16;
+  EVENT_TYPE_SNAPSHOT_INSTALLED = 17;
+  EVENT_TYPE_CONF_CHANGE = 18;
+  EVENT_TYPE_TRANSFER_START = 19;
+  EVENT_TYPE_TRANSFER_ABORT = 20;
+  EVENT_TYPE_CHECK_QUORUM_STEP_DOWN = 21;
+  EVENT_TYPE_MSG_DROPPED = 22;
+  EVENT_TYPE_NODE_START = 23;
+  EVENT_TYPE_CRASH = 24;
+  EVENT_TYPE_CLIENT_REQUEST = 25;
+  EVENT_TYPE_CLIENT_RESPONSE = 26;
+  EVENT_TYPE_SETTING_CHANGE = 27;
+  EVENT_TYPE_OVERFLOW = 28;
+}
+
+// Event is one observable occurrence; see internal/events for which
+// fields each type sets.
+message Event {
+  uint64 seq = 1;
+  int64 unix_nanos = 2;
+  uint64 node = 3;
+  EventType type = 4;
+  uint64 term = 5;
+  Role role = 6;
+  uint64 leader = 7;
+  uint64 from = 8;
+  uint64 to = 9;
+  uint64 peer = 10;
+  uint64 index = 11;
+  uint64 log_term = 12;
+  uint64 commit = 13;
+  uint64 offset = 14;
+  uint32 count = 15;
+  bool reject = 16;
+  bool pre_vote = 17;
+  string detail = 18;
+}
+
+message StreamEventsRequest {}
+
+message StreamEventsResponse {
+  repeated Event events = 1;
+}
+
+message SetLinkRulesRequest {
+  repeated LinkRule rules = 1;
+}
+
+message SetLinkRulesResponse {}
+
+message SetConfigRequest {
+  // time_dilation slows the clock down: each tick lasts this many times
+  // longer (1 to 100).
+  optional uint32 time_dilation = 1;
+  optional bool pre_vote = 2;
+  optional bool check_quorum = 3;
+}
+
+message SetConfigResponse {
+  uint32 time_dilation = 1;
+  bool pre_vote = 2;
+  bool check_quorum = 3;
+}
+
+message TransferLeadershipRequest {
+  uint64 target = 1;
+}
+
+message TransferLeadershipResponse {
+  uint64 leader = 1;
+  uint64 term = 2;
+}
+
+message AddNodeRequest {
+  uint64 id = 1;
+  // The new server's gRPC address.
+  string addr = 2;
+  // learner_only stops after adding the learner, without promoting it.
+  bool learner_only = 3;
+}
+
+message AddNodeResponse {
+  repeated uint64 voters = 1;
+  repeated uint64 learners = 2;
+}
+
+message RemoveNodeRequest {
+  uint64 id = 1;
+}
+
+message RemoveNodeResponse {
+  repeated uint64 voters = 1;
+  repeated uint64 learners = 2;
+}
+
+message CrashRequest {}
+
+message CrashResponse {}

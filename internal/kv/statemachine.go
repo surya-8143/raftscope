@@ -13,6 +13,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	kvv1 "github.com/surya-8143/raftscope/gen/kv/v1"
+	"github.com/surya-8143/raftscope/internal/raft"
 )
 
 var (
@@ -58,6 +59,9 @@ type StateMachine struct {
 	sessions    map[uint64]*session
 	lru         *list.List // of *session, least recently used first
 	maxSessions int
+	// members is the address book: the gRPC address of every server in
+	// the configuration, kept from configuration change entries.
+	members map[raft.NodeID]string
 }
 
 // NewStateMachine returns an empty state machine. maxSessions <= 0 means
@@ -71,6 +75,7 @@ func NewStateMachine(maxSessions int) *StateMachine {
 		sessions:    map[uint64]*session{},
 		lru:         list.New(),
 		maxSessions: maxSessions,
+		members:     map[raft.NodeID]string{},
 	}
 }
 
@@ -171,9 +176,10 @@ func (s *StateMachine) Sessions() int { return len(s.sessions) }
 //	keys uvarint | (key len uvarint | key | value len uvarint | value)...  sorted by key
 //	sessions uvarint | (client u64 | seq uvarint | result)...  least recently used first
 //	result: index uvarint | flags u8 | current len uvarint | current
+//	members: (see EncodeAddresses)  sorted by ID; absent in version 1
 const (
 	snapMagic   = "RSKV"
-	snapVersion = 1
+	snapVersion = 2
 )
 
 // Result flags in a snapshot.
@@ -220,7 +226,7 @@ func (s *StateMachine) Snapshot() []byte {
 		b = append(b, f)
 		b = appendBytes(b, r.Current)
 	}
-	return b
+	return append(b, EncodeAddresses(s.members)...)
 }
 
 func appendBytes(b, p []byte) []byte {
@@ -231,8 +237,12 @@ func appendBytes(b, p []byte) []byte {
 // Restore replaces the state with a snapshot made by Snapshot.
 func (s *StateMachine) Restore(snap []byte) error {
 	d := decoder{b: snap}
-	if len(snap) < len(snapMagic)+1 || string(snap[:len(snapMagic)]) != snapMagic || snap[len(snapMagic)] != snapVersion {
-		return fmt.Errorf("kv: not a snapshot (or an unknown version)")
+	if len(snap) < len(snapMagic)+1 || string(snap[:len(snapMagic)]) != snapMagic {
+		return fmt.Errorf("kv: not a snapshot")
+	}
+	version := snap[len(snapMagic)]
+	if version != 1 && version != snapVersion {
+		return fmt.Errorf("kv: unknown snapshot version %d", version)
 	}
 	d.b = d.b[len(snapMagic)+1:]
 	n := d.uvarint()
@@ -261,13 +271,17 @@ func (s *StateMachine) Restore(snap []byte) error {
 		cs.elem = lru.PushBack(cs)
 		sessions[cs.id] = cs
 	}
+	members := map[raft.NodeID]string{}
+	if version >= 2 && d.err == nil {
+		members = d.addresses()
+	}
 	if d.err == nil && len(d.b) != 0 {
 		d.err = fmt.Errorf("%d trailing bytes", len(d.b))
 	}
 	if d.err != nil {
 		return fmt.Errorf("kv: corrupt snapshot: %w", d.err)
 	}
-	s.data, s.sessions, s.lru = data, sessions, lru
+	s.data, s.sessions, s.lru, s.members = data, sessions, lru, members
 	return nil
 }
 

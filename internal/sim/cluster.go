@@ -22,8 +22,12 @@ import (
 
 // Options configures a Cluster.
 type Options struct {
-	// N is the number of servers, with IDs 1..N.
+	// N is the number of servers in the initial configuration, with IDs
+	// 1..N.
 	N int
+	// Spares is the number of extra servers, with IDs N+1..N+Spares, that
+	// start outside the configuration; ProposeConfChange can add them.
+	Spares int
 	// Seed determines every random choice in the run.
 	Seed uint64
 	// Net is the initial network behavior (default: Reliable).
@@ -55,6 +59,10 @@ type Options struct {
 	// SnapshotChunkSize is the InstallSnapshot chunk size.
 	SnapshotChunkSize uint64
 
+	// PreVote and CheckQuorum turn on those election rules on every
+	// server; SetPreVote and SetCheckQuorum change them during a run.
+	PreVote, CheckQuorum bool
+
 	// Trace, if set, receives a line for every delivered message and
 	// every state change. Useful when replaying a failing seed.
 	Trace func(format string, args ...any)
@@ -65,6 +73,11 @@ type simNode struct {
 	raft    *raft.Raft // nil while crashed
 	storage memStorage // the model of what is durable
 	disk    *storage.Storage
+	// spare servers boot with an empty configuration and join through
+	// configuration changes.
+	spare bool
+	// started is set once the node first booted.
+	started bool
 
 	// Volatile observations of the current incarnation.
 	state      raft.StateType
@@ -135,8 +148,15 @@ func New(opts Options) *Cluster {
 		c.net = *opts.Net
 	}
 	c.check = newChecker(c)
-	for i := 1; i <= opts.N; i++ {
-		c.nodes = append(c.nodes, &simNode{id: raft.NodeID(i)})
+	boot := raft.BootstrapEntry(c.initialVoters(), nil)
+	for i := 1; i <= opts.N+opts.Spares; i++ {
+		n := &simNode{id: raft.NodeID(i), spare: i > opts.N}
+		if !n.spare {
+			// Initial servers start from the bootstrap entry, the way a
+			// real node is set up; spares start empty and join.
+			c.persist(n, raft.BootstrapHardState, nil, []raft.Entry{boot})
+		}
+		c.nodes = append(c.nodes, n)
 	}
 	for _, n := range c.nodes {
 		c.start(n)
@@ -153,7 +173,14 @@ func (c *Cluster) IDs() []raft.NodeID {
 	return ids
 }
 
-func (c *Cluster) peers() []raft.NodeID { return c.IDs() }
+// initialVoters returns the initial configuration, servers 1..N.
+func (c *Cluster) initialVoters() []raft.NodeID {
+	ids := make([]raft.NodeID, c.opts.N)
+	for i := range ids {
+		ids[i] = raft.NodeID(i + 1)
+	}
+	return ids
+}
 
 func (c *Cluster) node(id raft.NodeID) *simNode { return c.nodes[id-1] }
 
@@ -171,6 +198,14 @@ func (c *Cluster) start(n *simNode) {
 			return
 		}
 		n.disk = d
+		if !n.started && !n.spare {
+			// First start: write the bootstrap state the model began with.
+			if err := d.Save(hs, nil, ents); err != nil {
+				c.fail(fmt.Errorf("%v: bootstrap storage: %w", n.id, err))
+				return
+			}
+			st.HardState, st.Entries = hs, slices.Clone(ents)
+		}
 		if st.HardState != hs || !sameSnapshot(st.Snapshot, snap) || !slices.EqualFunc(st.Entries, ents, sameEntry) {
 			c.fail(fmt.Errorf("%v: disk recovered %+v, snapshot %v, %d entries; model has %+v, snapshot %v, %d entries",
 				n.id, st.HardState, snapIndexOf(st.Snapshot), len(st.Entries), hs, snapIndexOf(snap), len(ents)))
@@ -178,9 +213,15 @@ func (c *Cluster) start(n *simNode) {
 		}
 		hs, snap, ents = st.HardState, st.Snapshot, st.Entries
 	}
+	var peers []raft.NodeID
+	if !n.spare {
+		peers = c.initialVoters()
+	}
 	r, err := raft.New(raft.Config{
 		ID:                n.id,
-		Peers:             c.peers(),
+		Peers:             peers,
+		PreVote:           c.opts.PreVote,
+		CheckQuorum:       c.opts.CheckQuorum,
 		ElectionTick:      c.opts.ElectionTick,
 		HeartbeatTick:     c.opts.HeartbeatTick,
 		MaxInflightMsgs:   c.opts.MaxInflightMsgs,
@@ -196,6 +237,7 @@ func (c *Cluster) start(n *simNode) {
 		return
 	}
 	n.raft = r
+	n.started = true
 	n.state = raft.StateFollower
 	n.term = hs.Term
 	n.lastCommit = hs.Commit
@@ -449,7 +491,8 @@ func sameSnapshot(a, b *raft.Snapshot) bool {
 		return a == b
 	}
 	return a.Meta.Index == b.Meta.Index && a.Meta.Term == b.Meta.Term &&
-		slices.Equal(a.Meta.Voters, b.Meta.Voters) && string(a.Data) == string(b.Data)
+		slices.Equal(a.Meta.Voters, b.Meta.Voters) && slices.Equal(a.Meta.Learners, b.Meta.Learners) &&
+		string(a.Data) == string(b.Data)
 }
 
 func snapIndexOf(s *raft.Snapshot) uint64 {
@@ -570,6 +613,65 @@ func (c *Cluster) Propose(id raft.NodeID, data []byte) (index, term uint64, ok b
 	c.handleReady(n)
 	return index, term, true
 }
+
+// ProposeConfChange proposes a membership change at node id, which must be
+// a running leader.
+func (c *Cluster) ProposeConfChange(id raft.NodeID, cc raft.ConfChange) (index uint64, err error) {
+	n := c.node(id)
+	if n.raft == nil {
+		return 0, fmt.Errorf("sim: %v is down", id)
+	}
+	if c.err != nil {
+		return 0, c.err
+	}
+	index, _, err = n.raft.ProposeConfChange(cc)
+	if err == nil {
+		c.tracef("%v proposed %v %v at %d", id, cc.Type, cc.NodeID, index)
+		c.handleReady(n)
+	}
+	return index, err
+}
+
+// TransferLeadership asks node id, which must be a running leader, to hand
+// leadership to to.
+func (c *Cluster) TransferLeadership(id, to raft.NodeID) error {
+	n := c.node(id)
+	if n.raft == nil {
+		return fmt.Errorf("sim: %v is down", id)
+	}
+	if err := n.raft.TransferLeadership(to); err != nil {
+		return err
+	}
+	c.tracef("%v transfers leadership to %v", id, to)
+	c.handleReady(n)
+	return nil
+}
+
+// SetPreVote turns PreVote on or off on every server, including those
+// that restart later.
+func (c *Cluster) SetPreVote(on bool) {
+	c.opts.PreVote = on
+	for _, n := range c.nodes {
+		if n.raft != nil {
+			n.raft.SetPreVote(on)
+		}
+	}
+}
+
+// SetCheckQuorum turns CheckQuorum on or off on every server, including
+// those that restart later.
+func (c *Cluster) SetCheckQuorum(on bool) {
+	c.opts.CheckQuorum = on
+	for _, n := range c.nodes {
+		if n.raft != nil {
+			n.raft.SetCheckQuorum(on)
+		}
+	}
+}
+
+// CommittedConf returns the configuration as of the global commit
+// frontier.
+func (c *Cluster) CommittedConf() raft.ConfState { return c.check.conf.Clone() }
 
 // ReadIndex issues a linearizable read on a node. ok is false if the node
 // is down or not the leader. The read's answer, if it ever comes, is

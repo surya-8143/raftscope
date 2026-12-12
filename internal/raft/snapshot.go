@@ -21,11 +21,15 @@ func (r *Raft) Compact(index uint64, data []byte) error {
 	if err != nil {
 		return err
 	}
+	cs := r.confAt(index)
 	r.snapshot = &Snapshot{
-		Meta: SnapshotMeta{Index: index, Term: term, Voters: slices.Clone(r.voters)},
+		Meta: SnapshotMeta{Index: index, Term: term, Voters: slices.Clone(cs.Voters), Learners: slices.Clone(cs.Learners)},
 		Data: data,
 	}
 	r.log.compact(index)
+	// Configuration changes up to index are now summed up in the snapshot.
+	r.confBase = cs
+	r.confPoints = slices.DeleteFunc(r.confPoints, func(p confPoint) bool { return p.index <= index })
 	r.event(Event{Type: EventSnapshotTaken, Index: index})
 	return nil
 }
@@ -112,6 +116,8 @@ func (r *Raft) restore(snap Snapshot) {
 	}
 	// Otherwise the whole log is discarded and replaced by the snapshot.
 	r.log.restore(meta)
+	r.confBase, r.confPoints = meta.Conf(), nil
+	r.setConf(r.conf())
 	r.snapshot = &snap
 	r.pendingInstall = &snap
 	r.event(Event{Type: EventSnapshotInstalled, Index: meta.Index, Peer: r.lead})
@@ -127,6 +133,14 @@ func (r *Raft) handleSnapshotResp(m Message) {
 	pr.recentActive = true
 	if pr.state != ProgressSnapshot || m.Index != pr.pendingSnapshot {
 		return // an answer about an older transfer
+	}
+	if m.Offset == pr.snapOffset && pr.probeSent {
+		// A second answer for the same chunk (a heartbeat resent it, or
+		// the network duplicated it): the next chunk is already on its
+		// way. Sending it again would double the traffic for the rest of
+		// the transfer. A lower offset is honored: the follower may have
+		// lost what it had.
+		return
 	}
 	pr.snapOffset = m.Offset
 	pr.probeSent = false

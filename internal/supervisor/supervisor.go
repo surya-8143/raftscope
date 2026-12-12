@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,12 +36,15 @@ type Options struct {
 
 // Supervisor owns the node processes of a local cluster.
 type Supervisor struct {
-	opts  Options
-	peers map[raft.NodeID]string
+	opts Options
 
 	outMu sync.Mutex
 	mu    sync.Mutex
-	procs map[raft.NodeID]*proc
+	peers map[raft.NodeID]string
+	// joiners were added after the cluster was created; they start with
+	// --join and wait to be added to the configuration.
+	joiners map[raft.NodeID]bool
+	procs   map[raft.NodeID]*proc
 }
 
 type proc struct {
@@ -70,7 +74,7 @@ func New(opts Options) (*Supervisor, error) {
 		}
 		opts.Exe = exe
 	}
-	s := &Supervisor{opts: opts, peers: map[raft.NodeID]string{}, procs: map[raft.NodeID]*proc{}}
+	s := &Supervisor{opts: opts, peers: map[raft.NodeID]string{}, joiners: map[raft.NodeID]bool{}, procs: map[raft.NodeID]*proc{}}
 	for i := 1; i <= opts.Nodes; i++ {
 		s.peers[raft.NodeID(i)] = fmt.Sprintf("%s:%d", opts.Host, opts.BasePort+i-1)
 	}
@@ -78,10 +82,20 @@ func New(opts Options) (*Supervisor, error) {
 }
 
 // Peers returns every node's address.
-func (s *Supervisor) Peers() map[raft.NodeID]string { return s.peers }
+func (s *Supervisor) Peers() map[raft.NodeID]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return maps.Clone(s.peers)
+}
 
 // IDs returns the node IDs in order.
 func (s *Supervisor) IDs() []raft.NodeID {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.idsLocked()
+}
+
+func (s *Supervisor) idsLocked() []raft.NodeID {
 	ids := make([]raft.NodeID, 0, len(s.peers))
 	for id := range s.peers {
 		ids = append(ids, id)
@@ -90,10 +104,30 @@ func (s *Supervisor) IDs() []raft.NodeID {
 	return ids
 }
 
+// AddNode allocates the next node ID and port for a server that will join
+// the running cluster. Start it, then add it through the leader's Admin
+// service.
+func (s *Supervisor) AddNode() (raft.NodeID, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ids := s.idsLocked()
+	id := ids[len(ids)-1] + 1
+	addr := fmt.Sprintf("%s:%d", s.opts.Host, s.opts.BasePort+int(id)-1)
+	s.peers[id] = addr
+	s.joiners[id] = true
+	return id, addr
+}
+
 // PeerFlag formats the peer list for `raftscope node --peers`.
 func (s *Supervisor) PeerFlag() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.peerFlagLocked()
+}
+
+func (s *Supervisor) peerFlagLocked() string {
 	var parts []string
-	for _, id := range s.IDs() {
+	for _, id := range s.idsLocked() {
 		parts = append(parts, fmt.Sprintf("%d=%s", id, s.peers[id]))
 	}
 	return strings.Join(parts, ",")
@@ -106,19 +140,22 @@ func (s *Supervisor) DataDir(id raft.NodeID) string {
 
 // Start launches node id unless it is already running.
 func (s *Supervisor) Start(id raft.NodeID) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if _, ok := s.peers[id]; !ok {
 		return fmt.Errorf("supervisor: no node %v", id)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if p := s.procs[id]; p != nil && !p.done() {
 		return fmt.Errorf("supervisor: %v is already running (pid %d)", id, p.cmd.Process.Pid)
 	}
 	args := append([]string{"node",
 		"--id", fmt.Sprint(uint64(id)),
-		"--peers", s.PeerFlag(),
+		"--peers", s.peerFlagLocked(),
 		"--data-dir", s.DataDir(id),
 	}, s.opts.NodeArgs...)
+	if s.joiners[id] {
+		args = append(args, "--join")
+	}
 	cmd := exec.Command(s.opts.Exe, args...)
 	out, err := cmd.StdoutPipe()
 	if err != nil {

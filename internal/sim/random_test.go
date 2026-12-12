@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"runtime"
+	"slices"
 	"sync"
 	"testing"
 
@@ -22,10 +23,13 @@ var (
 )
 
 // TestRandomizedSim runs many randomized executions. Each seed picks a
-// cluster size, a network fault model and a schedule of proposals,
-// partitions, one-way link failures, crashes and restarts. The checker
-// verifies safety after every step; at the end the faults are healed and
-// the cluster must commit a new entry on every node (liveness).
+// cluster size, a network fault model and a schedule of proposals, reads,
+// partitions, one-way link failures, crashes and restarts, leadership
+// transfers, PreVote and CheckQuorum toggles and, on half the seeds,
+// membership changes (spare servers join, members are promoted and
+// removed). The checker verifies safety after every step; at the end the
+// faults are healed and the cluster must commit a new entry on every
+// member (liveness).
 //
 //	go test ./internal/sim -run TestRandomizedSim -seeds=1000
 //	go test ./internal/sim -run TestRandomizedSim -seed=42 -simtrace
@@ -82,9 +86,9 @@ func TestRandomizedSim(t *testing.T) {
 	close(work)
 	wg.Wait()
 
-	t.Logf("%d seeds: %d ticks, %d leaders elected, %d entries committed, %d crashes (%d while persisting), %d partitions, %d snapshots taken, %d installed (%d interrupted by a crash), %d of %d reads confirmed, %d runs on disk",
+	t.Logf("%d seeds: %d ticks, %d leaders elected, %d entries committed, %d crashes (%d while persisting), %d partitions, %d snapshots taken, %d installed (%d interrupted by a crash), %d of %d reads confirmed, %d leadership transfers started, %d membership changes committed, %d runs on disk",
 		len(seeds), stats.ticks, stats.leaders, stats.committed, stats.crashes, stats.midReady, stats.partitions,
-		stats.snapshots, stats.installs, stats.installCrashes, stats.readsServed, stats.reads, stats.disk)
+		stats.snapshots, stats.installs, stats.installCrashes, stats.readsServed, stats.reads, stats.transfers, stats.confChanges, stats.disk)
 	for i, f := range failures {
 		if i == 5 {
 			t.Errorf("... and %d more failing seeds", len(failures)-5)
@@ -97,6 +101,7 @@ func TestRandomizedSim(t *testing.T) {
 type runStats struct {
 	ticks, leaders, committed, crashes, midReady, partitions, disk int
 	snapshots, installs, installCrashes, reads, readsServed        int
+	transfers, confChanges                                         int
 }
 
 func (s *runStats) add(o runStats) {
@@ -112,6 +117,31 @@ func (s *runStats) add(o runStats) {
 	s.installCrashes += o.installCrashes
 	s.reads += o.reads
 	s.readsServed += o.readsServed
+	s.transfers += o.transfers
+	s.confChanges += o.confChanges
+}
+
+// randomConfChange picks a membership change that fits cs, among total
+// servers: a non-member joins as a learner, a learner is promoted (or
+// dropped), a voter is removed. Voters stay between 3 and 7.
+func randomConfChange(rng *rand.Rand, cs raft.ConfState, total int) (raft.ConfChange, bool) {
+	id := raft.NodeID(rng.IntN(total) + 1)
+	switch {
+	case slices.Contains(cs.Learners, id):
+		if rng.IntN(3) == 0 {
+			return raft.ConfChange{Type: raft.ConfRemoveNode, NodeID: id}, true
+		}
+		if len(cs.Voters) < 7 {
+			return raft.ConfChange{Type: raft.ConfAddVoter, NodeID: id}, true
+		}
+	case slices.Contains(cs.Voters, id):
+		if len(cs.Voters) > 3 {
+			return raft.ConfChange{Type: raft.ConfRemoveNode, NodeID: id}, true
+		}
+	default:
+		return raft.ConfChange{Type: raft.ConfAddLearner, NodeID: id}, true
+	}
+	return raft.ConfChange{}, false
 }
 
 func randomNet(rng *rand.Rand) NetConfig {
@@ -160,13 +190,36 @@ func runRandomized(seed uint64, ticks int, trace func(string, ...any), diskDir s
 			opts.CrashMidSnapshot = []float64{0.05, 0.2}[rng.IntN(2)]
 		}
 	}
+	// Election rules and membership changes vary per seed too; the rules
+	// are also toggled during the run.
+	opts.PreVote = rng.IntN(2) == 0
+	opts.CheckQuorum = rng.IntN(2) == 0
+	membership := rng.IntN(2) == 0
+	if membership {
+		opts.Spares = 1 + rng.IntN(2)
+	}
+	total := n + opts.Spares
 	c := New(opts)
 	defer c.Close()
 	var st runStats
 	if diskDir != "" {
 		st.disk = 1
 	}
-	randomID := func() raft.NodeID { return raft.NodeID(rng.IntN(n) + 1) }
+	randomID := func() raft.NodeID { return raft.NodeID(rng.IntN(total) + 1) }
+	// randomLeader returns a node that believes it leads (deposed leaders
+	// included), or None.
+	randomLeader := func() raft.NodeID {
+		var ls []raft.NodeID
+		for _, id := range c.IDs() {
+			if s, up := c.Status(id); up && s.State == raft.StateLeader {
+				ls = append(ls, id)
+			}
+		}
+		if len(ls) == 0 {
+			return raft.None
+		}
+		return ls[rng.IntN(len(ls))]
+	}
 	var cmd uint64
 
 	// Fault intensity varies per seed so that some runs are calm and some
@@ -248,6 +301,21 @@ func runRandomized(seed uint64, ticks int, trace func(string, ...any), diskDir s
 				c.Restart(id)
 				st.crashes++
 			}
+		case a < 27*chaos:
+			if l := randomLeader(); l != raft.None && c.TransferLeadership(l, randomID()) == nil {
+				st.transfers++
+			}
+		case a < 28*chaos:
+			c.SetPreVote(rng.IntN(2) == 0)
+		case a < 29*chaos:
+			c.SetCheckQuorum(rng.IntN(2) == 0)
+		case membership && a < 37*chaos:
+			if l := randomLeader(); l != raft.None {
+				s, _ := c.Status(l)
+				if cc, ok := randomConfChange(rng, s.Conf, total); ok {
+					c.ProposeConfChange(l, cc) // refused while a change is pending
+				}
+			}
 		}
 		c.Tick(1)
 	}
@@ -262,9 +330,26 @@ func runRandomized(seed uint64, ticks int, trace func(string, ...any), diskDir s
 	c.Heal()
 	c.SetNet(Reliable)
 	c.SetCrashMidReady(0)
-	for _, id := range c.IDs() {
-		c.Restart(id)
+	// Members run. With PreVote and CheckQuorum both off, servers outside
+	// the committed configuration are shut down, as an operator would
+	// after removing them: a removed server that never learned of its
+	// removal would otherwise depose the leader on every election timeout
+	// (thesis §4.2.3). With either rule on they keep running, and must not
+	// get in the way.
+	shield := c.opts.PreVote || c.opts.CheckQuorum
+	decommission := func() []raft.NodeID {
+		cs := c.CommittedConf()
+		members := append(slices.Clone(cs.Voters), cs.Learners...)
+		for _, id := range c.IDs() {
+			if shield || slices.Contains(members, id) {
+				c.Restart(id)
+			} else if c.Up(id) {
+				c.Crash(id)
+			}
+		}
+		return members
 	}
+	decommission()
 	cmd++
 	final := Cmd(cmd)
 	// A new leader may first have to ship a long uncommitted suffix to a
@@ -275,15 +360,18 @@ func runRandomized(seed uint64, ticks int, trace func(string, ...any), diskDir s
 			longest = max(longest, int64(s.LastIndex))
 		}
 	}
-	index, err := c.OneWithin(final, n/2+1, true, 1000+10*longest, 200+5*longest)
+	index, err := c.OneWithin(final, len(c.CommittedConf().Voters)/2+1, true, 1000+10*longest, 200+5*longest)
 	if err != nil {
-		return st, fmt.Errorf("seed %d: liveness after healing: %w", seed, err)
+		return st, fmt.Errorf("seed %d: liveness after healing: %w:%s", seed, err, c.describe(c.IDs()))
 	}
-	// ...and every node must eventually catch up. With tiny messages and
+	// Any change still in the leader's log came before the final entry, so
+	// it has committed too: these are the members.
+	members := decommission()
+	// ...and every member must eventually catch up. With tiny messages and
 	// stop-and-wait replication a lagging node needs one round trip per
 	// entry, so the budget scales with the log length.
 	caughtUp := func() bool {
-		for _, id := range c.IDs() {
+		for _, id := range members {
 			if c.AppliedIndex(id) < index {
 				return false
 			}
@@ -294,10 +382,10 @@ func runRandomized(seed uint64, ticks int, trace func(string, ...any), diskDir s
 		if err := c.Err(); err != nil {
 			return st, err
 		}
-		return st, fmt.Errorf("seed %d: not every node caught up to index %d after healing", seed, index)
+		return st, fmt.Errorf("seed %d: not every member caught up to index %d after healing:%s", seed, index, c.describe(members))
 	}
 	// A read at the leader must be answered, and reflect the final entry.
-	for _, id := range c.IDs() {
+	for _, id := range members {
 		if s, _ := c.Status(id); s.State != raft.StateLeader {
 			continue
 		}
@@ -316,10 +404,10 @@ func runRandomized(seed uint64, ticks int, trace func(string, ...any), diskDir s
 			return st, fmt.Errorf("seed %d: read at %v answered at index %d, before the final entry %d", seed, id, got, index)
 		}
 	}
-	// Every node must hold the same applied log up to that index.
+	// Every member must hold the same applied log up to that index.
 	for i := uint64(1); i <= index; i++ {
 		var ref raft.Entry
-		for j, id := range c.IDs() {
+		for j, id := range members {
 			e, ok := c.Applied(id, i)
 			if !ok {
 				return st, fmt.Errorf("seed %d: %v did not apply index %d", seed, id, i)
@@ -335,6 +423,7 @@ func runRandomized(seed uint64, ticks int, trace func(string, ...any), diskDir s
 	st.committed = int(c.CommittedIndex())
 	st.snapshots, st.installs, st.installCrashes = c.SnapshotsTaken, c.SnapshotsInstalled, c.MidReadySnapshotCrashes
 	st.readsServed = c.ReadsServed()
+	st.confChanges = c.check.confChanges
 	return st, c.Err()
 }
 

@@ -21,6 +21,7 @@ package raft
 import (
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // NodeID identifies a server. Zero is reserved for "nobody".
@@ -96,8 +97,14 @@ func (hs HardState) IsEmpty() bool { return hs == HardState{} }
 type SnapshotMeta struct {
 	Index uint64
 	Term  uint64
-	// Voters is the cluster configuration as of Index.
-	Voters []NodeID
+	// Voters and Learners are the cluster configuration as of Index.
+	Voters   []NodeID
+	Learners []NodeID
+}
+
+// Conf returns the configuration recorded in the snapshot.
+func (m SnapshotMeta) Conf() ConfState {
+	return ConfState{Voters: slices.Clone(m.Voters), Learners: slices.Clone(m.Learners)}
 }
 
 // Snapshot is a state machine snapshot with its metadata. Data is opaque to
@@ -192,6 +199,10 @@ type Message struct {
 	// matching MsgAppResp; ReadIndex uses it to confirm leadership.
 	ReadSeq uint64
 
+	// Force marks a MsgVote of an election started by leadership transfer:
+	// voters grant it even though they recently heard from a leader.
+	Force bool
+
 	// InstallSnapshot fields (MsgSnap, MsgSnapResp).
 	SnapMeta *SnapshotMeta
 	Offset   uint64
@@ -266,10 +277,20 @@ const (
 	// EventSnapshotInstalled: a snapshot at Index from leader Peer replaced
 	// the log.
 	EventSnapshotInstalled
+	// EventConfChange: the configuration change Change for node Peer, at
+	// log index Index, took effect.
+	EventConfChange
+	// EventTransferStart: the leader started handing leadership to Peer.
+	EventTransferStart
+	// EventTransferAbort: the transfer to Peer did not finish in time.
+	EventTransferAbort
+	// EventCheckQuorumStepDown: the leader stepped down because it had not
+	// heard from a majority within an election timeout.
+	EventCheckQuorumStepDown
 )
 
 var eventNames = [...]string{"StateChange", "ElectionStart", "VoteGranted", "Commit", "LogTruncate",
-	"SnapshotTaken", "SnapshotInstalled"}
+	"SnapshotTaken", "SnapshotInstalled", "ConfChange", "TransferStart", "TransferAbort", "CheckQuorumStepDown"}
 
 func (t EventType) String() string {
 	if int(t) < len(eventNames) {
@@ -287,6 +308,7 @@ type Event struct {
 	Peer    NodeID
 	Index   uint64
 	PreVote bool
+	Change  ConfChangeType
 }
 
 // ProgressState is the leader's replication mode for one follower.
@@ -321,6 +343,9 @@ type PeerStatus struct {
 	Next     uint64
 	State    ProgressState
 	Inflight int
+	Learner  bool
+	// RecentActive: the peer answered since the last CheckQuorum round.
+	RecentActive bool
 	// PendingSnapshot and SnapshotSent describe a snapshot transfer in
 	// progress (State == ProgressSnapshot).
 	PendingSnapshot uint64
@@ -344,7 +369,13 @@ type Status struct {
 	RandomizedElectionTimeout int
 	HeartbeatElapsed          int
 
-	// Progress is set only on the leader, ordered by peer ID.
+	// Conf is the configuration in effect, uncommitted changes included.
+	Conf           ConfState
+	PreVote        bool
+	CheckQuorum    bool
+	LeadTransferee NodeID
+
+	// Progress is set only on the leader, for every member, ordered by ID.
 	Progress []PeerStatus
 }
 
@@ -352,6 +383,9 @@ type Status struct {
 var (
 	// ErrNotLeader is returned by Propose on a non-leader.
 	ErrNotLeader = errors.New("raft: not leader")
+	// ErrTransferring is returned by Propose while the leader is handing
+	// leadership to another server.
+	ErrTransferring = errors.New("raft: leadership transfer in progress")
 	// ErrCompacted means the requested index is covered by a snapshot.
 	ErrCompacted = errors.New("raft: index compacted")
 	// ErrUnavailable means the requested index is beyond the last entry.

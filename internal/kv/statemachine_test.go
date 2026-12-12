@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"testing"
 
 	kvv1 "github.com/surya-8143/raftscope/gen/kv/v1"
+	"github.com/surya-8143/raftscope/internal/raft"
 )
 
 type applier struct {
@@ -190,5 +192,44 @@ func TestSnapshotRoundTrip(t *testing.T) {
 		if err := NewStateMachine(0).Restore(bad); err == nil {
 			t.Fatalf("Restore accepted a damaged snapshot of %d bytes", len(bad))
 		}
+	}
+}
+
+func TestMembersAddressBook(t *testing.T) {
+	sm := NewStateMachine(0)
+	boot := map[raft.NodeID]string{1: "h:9001", 2: "h:9002", 3: "h:9003"}
+	for _, cc := range []raft.ConfChange{
+		{Type: raft.ConfBootstrap, Voters: []raft.NodeID{1, 2, 3}, Context: EncodeAddresses(boot)},
+		{Type: raft.ConfAddLearner, NodeID: 4, Context: []byte("h:9004")},
+		{Type: raft.ConfAddVoter, NodeID: 4},
+		{Type: raft.ConfRemoveNode, NodeID: 2},
+	} {
+		if err := sm.ApplyConfChange(cc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := map[raft.NodeID]string{1: "h:9001", 3: "h:9003", 4: "h:9004"}
+	if got := sm.Members(); !maps.Equal(got, want) {
+		t.Fatalf("members %v, want %v", got, want)
+	}
+
+	// The address book is part of the snapshot.
+	r := NewStateMachine(0)
+	if err := r.Restore(sm.Snapshot()); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Members(); !maps.Equal(got, want) {
+		t.Fatalf("members after restore %v, want %v", got, want)
+	}
+
+	// A version 1 snapshot (no address book) still restores.
+	v2 := NewStateMachine(0).Snapshot()
+	v1 := bytes.Clone(v2[:len(v2)-1]) // drop the empty address book
+	v1[len(snapMagic)] = 1
+	if err := NewStateMachine(0).Restore(v1); err != nil {
+		t.Fatalf("version 1 snapshot: %v", err)
+	}
+	if _, err := DecodeAddresses([]byte{5}); err == nil {
+		t.Fatal("decoded a truncated address book")
 	}
 }

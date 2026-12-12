@@ -46,6 +46,7 @@ message SnapshotMeta {
   uint64 index = 1;
   uint64 term = 2;
   repeated uint64 voters = 3;
+  repeated uint64 learners = 4;
 }
 
 // Message mirrors raft.Message; see internal/raft/types.go for the meaning
@@ -67,4 +68,5 @@ message Message {
   uint64 offset = 14;
   bytes chunk = 15;
   bool done = 16;
+  bool force = 17;
 }

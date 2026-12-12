@@ -8,7 +8,7 @@ import (
 
 // bcastAppend sends pending entries to every follower that is not paused.
 func (r *Raft) bcastAppend() {
-	for _, id := range r.voters {
+	for _, id := range r.members() {
 		if id != r.id {
 			r.maybeSendAppend(id, false)
 		}
@@ -17,7 +17,7 @@ func (r *Raft) bcastAppend() {
 
 // bcastHeartbeat sends a heartbeat to every follower.
 func (r *Raft) bcastHeartbeat() {
-	for _, id := range r.voters {
+	for _, id := range r.members() {
 		if id != r.id {
 			r.sendHeartbeat(id)
 		}
@@ -114,6 +114,10 @@ func (r *Raft) handleAppend(m Message) {
 		if truncatedAt != 0 {
 			r.event(Event{Type: EventLogTruncate, Index: truncatedAt, Peer: m.From})
 		}
+		if len(m.Entries) > 0 {
+			// The appended (or replaced) entries may change the configuration.
+			r.rebuildConf(m.Entries[0].Index)
+		}
 		if r.log.committed > oldCommit {
 			r.event(Event{Type: EventCommit, Index: r.log.committed})
 		}
@@ -156,7 +160,9 @@ func (r *Raft) handleAppendResp(m Message) {
 		pr.maybeUpdate(m.Index)
 		pr.becomeProbe()
 		pr.next = pr.match + 1
-		r.maybeCommit()
+		if r.maybeCommit(); r.state != StateLeader {
+			return
+		}
 		r.maybeSendAppend(m.From, true)
 		return
 	}
@@ -197,8 +203,14 @@ func (r *Raft) handleAppendResp(m Message) {
 	}
 	if updated {
 		r.maybeCommit()
+		if r.state != StateLeader {
+			return // committed our own removal
+		}
 	}
 	for r.maybeSendAppend(m.From, false) {
+	}
+	if m.From == r.leadTransferee && pr.match == r.log.lastIndex() {
+		r.sendTimeoutNow(m.From)
 	}
 }
 
@@ -222,5 +234,6 @@ func (r *Raft) maybeCommit() bool {
 	r.log.commitTo(mci)
 	r.event(Event{Type: EventCommit, Index: mci})
 	r.startWaitingReads()
+	r.maybeStepDownRemoved()
 	return true
 }

@@ -293,6 +293,7 @@ type SnapshotMeta struct {
 	Index         uint64                 `protobuf:"varint,1,opt,name=index,proto3" json:"index,omitempty"`
 	Term          uint64                 `protobuf:"varint,2,opt,name=term,proto3" json:"term,omitempty"`
 	Voters        []uint64               `protobuf:"varint,3,rep,packed,name=voters,proto3" json:"voters,omitempty"`
+	Learners      []uint64               `protobuf:"varint,4,rep,packed,name=learners,proto3" json:"learners,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -348,6 +349,13 @@ func (x *SnapshotMeta) GetVoters() []uint64 {
 	return nil
 }
 
+func (x *SnapshotMeta) GetLearners() []uint64 {
+	if x != nil {
+		return x.Learners
+	}
+	return nil
+}
+
 // Message mirrors raft.Message; see internal/raft/types.go for the meaning
 // of each field per message type.
 type Message struct {
@@ -368,6 +376,7 @@ type Message struct {
 	Offset        uint64                 `protobuf:"varint,14,opt,name=offset,proto3" json:"offset,omitempty"`
 	Chunk         []byte                 `protobuf:"bytes,15,opt,name=chunk,proto3" json:"chunk,omitempty"`
 	Done          bool                   `protobuf:"varint,16,opt,name=done,proto3" json:"done,omitempty"`
+	Force         bool                   `protobuf:"varint,17,opt,name=force,proto3" json:"force,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -514,6 +523,13 @@ func (x *Message) GetDone() bool {
 	return false
 }
 
+func (x *Message) GetForce() bool {
+	if x != nil {
+		return x.Force
+	}
+	return false
+}
+
 var File_raft_v1_raft_proto protoreflect.FileDescriptor
 
 const file_raft_v1_raft_proto_rawDesc = "" +
@@ -526,11 +542,12 @@ const file_raft_v1_raft_proto_rawDesc = "" +
 	"\x04term\x18\x01 \x01(\x04R\x04term\x12\x14\n" +
 	"\x05index\x18\x02 \x01(\x04R\x05index\x12&\n" +
 	"\x04type\x18\x03 \x01(\x0e2\x12.raft.v1.EntryTypeR\x04type\x12\x12\n" +
-	"\x04data\x18\x04 \x01(\fR\x04data\"P\n" +
+	"\x04data\x18\x04 \x01(\fR\x04data\"l\n" +
 	"\fSnapshotMeta\x12\x14\n" +
 	"\x05index\x18\x01 \x01(\x04R\x05index\x12\x12\n" +
 	"\x04term\x18\x02 \x01(\x04R\x04term\x12\x16\n" +
-	"\x06voters\x18\x03 \x03(\x04R\x06voters\"\xd3\x03\n" +
+	"\x06voters\x18\x03 \x03(\x04R\x06voters\x12\x1a\n" +
+	"\blearners\x18\x04 \x03(\x04R\blearners\"\xe9\x03\n" +
 	"\aMessage\x12(\n" +
 	"\x04type\x18\x01 \x01(\x0e2\x14.raft.v1.MessageTypeR\x04type\x12\x12\n" +
 	"\x04from\x18\x02 \x01(\x04R\x04from\x12\x0e\n" +
@@ -548,7 +565,8 @@ const file_raft_v1_raft_proto_rawDesc = "" +
 	"\tsnap_meta\x18\r \x01(\v2\x15.raft.v1.SnapshotMetaR\bsnapMeta\x12\x16\n" +
 	"\x06offset\x18\x0e \x01(\x04R\x06offset\x12\x14\n" +
 	"\x05chunk\x18\x0f \x01(\fR\x05chunk\x12\x12\n" +
-	"\x04done\x18\x10 \x01(\bR\x04done*\x9b\x02\n" +
+	"\x04done\x18\x10 \x01(\bR\x04done\x12\x14\n" +
+	"\x05force\x18\x11 \x01(\bR\x05force*\x9b\x02\n" +
 	"\vMessageType\x12\x1c\n" +
 	"\x18MESSAGE_TYPE_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11MESSAGE_TYPE_VOTE\x10\x01\x12\x1a\n" +

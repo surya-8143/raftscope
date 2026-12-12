@@ -9,7 +9,8 @@ import (
 // testCluster wraps a Cluster with helpers that fail the test on error.
 type testCluster struct {
 	*Cluster
-	t *testing.T
+	t       *testing.T
+	loadSeq uint64
 }
 
 func newT(t *testing.T, opts Options) *testCluster {

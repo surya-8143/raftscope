@@ -24,6 +24,9 @@ var (
 	ErrUnknownOutcome = errors.New("kv: write outcome unknown, retry")
 	// ErrStopped: the server is shutting down.
 	ErrStopped = errors.New("kv: server stopped")
+	// ErrBusy: the leader is handing leadership over and takes no writes
+	// for a moment. Nothing was executed; retry.
+	ErrBusy = errors.New("kv: leadership transfer in progress, retry")
 )
 
 // Limits on request sizes.
@@ -98,7 +101,7 @@ func (s *Service) toStatus(err error) error {
 			st = d
 		}
 		return st.Err()
-	case errors.Is(err, ErrUnknownOutcome), errors.Is(err, ErrStopped):
+	case errors.Is(err, ErrUnknownOutcome), errors.Is(err, ErrStopped), errors.Is(err, ErrBusy):
 		return status.Error(codes.Unavailable, err.Error())
 	case errors.Is(err, ErrSessionExpired):
 		return status.Error(codes.Aborted, err.Error())

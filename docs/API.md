@@ -344,6 +344,8 @@ messages it was holding back.
 
 - `node`, `term` and `index` say which node served the request, and at what
   point of its log.
+- `found` says whether the key existed, for get, delete and CAS; it is
+  always false on a put.
 - `deleted` appears on deletes.
 - `swapped` appears on CAS. There `value` is the value before the swap.
 

@@ -9,6 +9,7 @@ Raft is easy to get almost right. The bugs that remain hide in rare interleaving
 | Integration tests | `test/integration` | 3- and 5-node clusters over real gRPC, in one process | the driver loop, transport, client library and Admin service |
 | Linearizability | `test/linearizability` | real `raftscope node` processes that are killed, partitioned and slowed down while clients run | everything a client can observe, end to end |
 | Gateway | `internal/gateway` | a real 3-node cluster behind the gateway's REST and WebSocket API, and a 5-node cluster playing every shipped scenario | the API the dashboard uses, and the claims each scenario narrates (its expectations must all hold) |
+| Dashboard | `web/` | `npm run typecheck`, `npm run lint` (oxlint, warnings fail) and `npm run build` (`.\scripts\test.ps1 -Web`, `make web-check`); then the [dashboard checklist](#the-dashboard-checklist), in a browser | type errors and React mistakes; the checklist covers what the eye has to judge |
 
 ## Running the tests
 
@@ -124,6 +125,25 @@ The seed fixes the chaos schedule and the clients' choices, but not the timing o
 | `-no-chaos` | off | the same workload without faults |
 
 `go test -short` does a single run.
+
+## The dashboard checklist
+
+What a browser has to judge is checked by hand (or by a script driving a real browser) against `raftscope cluster --nodes 5` and <http://localhost:8080>:
+
+| Check | How |
+|---|---|
+| A leader is elected within about 1 s | open the Cluster page on a fresh cluster |
+| Killing the leader elects a new one in under 1 s at 1x, and the ring shows the election | Kill leader; watch candidates turn amber and vote dots fly |
+| With a 2\|3 partition, writes to the minority fail or time out and writes to the majority succeed | put the old leader and one follower in group B; write to each side in the KV console |
+| After healing, the logs converge | Heal all; the log strips line up again and no entry stays ringed |
+| At 20x slower, single vote and append messages can be followed | speed chip 20x, then Kill leader |
+| PreVote off vs on differs visibly | the "Disruptive rejoin" scenario: the term jumps with PreVote off, stays put with it on |
+| A wiped node catches up through InstallSnapshot | write more than `--snapshot-every` keys, Wipe a follower; its node detail counts an installed snapshot |
+| A stale read on a partitioned follower returns old data; a linearizable read there does not | isolate a follower, overwrite a key, read it from that follower both ways |
+| The benchmark shows the throughput gap during a leader failure | start a benchmark, Kill leader while it runs |
+| A recording replays | Replay page: open the session and scrub the slider |
+
+A run of all ten on a 5-node cluster on one Windows laptop, on 2026-12-14, passed every check. In that run a new leader was seen 274 ms after the kill, the healed logs converged within 76 ms, and the lowest 0.5 s throughput sample after the kill was 1,956 ops/s, against 3,188 ops/s over the whole benchmark. These are single observations on a busy machine, not benchmarks; `raftscope bench` and docs/BENCHMARKS.md give measured numbers.
 
 ## Does it catch bugs?
 

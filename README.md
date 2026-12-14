@@ -2,7 +2,7 @@
 
 **A replicated key-value database built on Raft consensus, written from scratch in Go, with a live visual chaos lab in the browser.**
 
-> Status: under construction. Done so far: Phase 0 (setup), Phase 1 (the pure Raft core with leader election and log replication, plus the deterministic simulator), Phase 2 (a crash-safe write-ahead log and crash recovery), Phase 3 (snapshots, log compaction and chunked snapshot transfer), Phase 4 (the key-value service over gRPC, with linearizable ReadIndex reads, exactly-once writes and a CLI), Phase 5 (PreVote, CheckQuorum, leadership transfer, single-server membership changes with learners, the Admin service with an event stream, and fault injection on every link), Phase 6 (a linearizability harness: real node processes are killed, partitioned and slowed down while clients run, and Porcupine checks every history) and Phase 7 (the gateway: a REST and WebSocket API for the dashboard, session recordings and five guided scenarios). See [docs/PLAN.md](docs/PLAN.md) for the full plan.
+> Status: under construction. Done so far: Phase 0 (setup), Phase 1 (the pure Raft core with leader election and log replication, plus the deterministic simulator), Phase 2 (a crash-safe write-ahead log and crash recovery), Phase 3 (snapshots, log compaction and chunked snapshot transfer), Phase 4 (the key-value service over gRPC, with linearizable ReadIndex reads, exactly-once writes and a CLI), Phase 5 (PreVote, CheckQuorum, leadership transfer, single-server membership changes with learners, the Admin service with an event stream, and fault injection on every link), Phase 6 (a linearizability harness: real node processes are killed, partitioned and slowed down while clients run, and Porcupine checks every history), Phase 7 (the gateway: a REST and WebSocket API for the dashboard, session recordings and five guided scenarios) and Phase 8 (the chaos-lab dashboard). See [docs/PLAN.md](docs/PLAN.md) for the full plan.
 
 ## What it is
 
@@ -30,7 +30,7 @@
 | `scenarios/` | the guided demos the gateway plays (JSON, embedded in the binary) |
 | `test/integration` | multi-node tests over real gRPC |
 | `test/linearizability` | Porcupine linearizability checks of real node processes under randomized faults |
-| `web/` | React + TypeScript dashboard |
+| `web/` | React + TypeScript dashboard (Vite, Tailwind; charts and the cluster view are hand-written SVG) |
 | `docs/` | plan, design, API, testing and benchmark docs |
 | `scripts/` | PowerShell helpers for Windows (`build`, `test`, `gen`, `dev`) |
 
@@ -60,7 +60,25 @@ curl.exe -X POST http://localhost:8080/api/chaos/kill/leader
 curl.exe -X POST http://localhost:8080/api/scenarios/1-leader-crash/play
 ```
 
+### The dashboard
+
+Open <http://localhost:8080> once the cluster is up. It has five pages:
+
+| Page | What it shows |
+|---|---|
+| Cluster | The nodes on a ring, colored by role, each with its term and an election-timer ring. Dots travel along the edges for every message (append, heartbeat, vote request, vote reply, snapshot); blocked links are dashed red and dropped messages burst. Below: each node's log, aligned by index (entries colored by term, uncommitted ones faded, entries that conflict with the leader ringed in red), and a filterable event timeline. The side panel kills, restarts, wipes, adds and removes nodes, builds partitions, changes the clock speed (up to 100x slower), toggles PreVote and CheckQuorum and transfers leadership. Click an edge to block, drop, delay, duplicate or reorder messages on one link. |
+| KV console | put, get, delete and compare-and-swap, sent through the cluster or pinned to one node, with linearizable or stale reads. Each request shows the node that served it and its latency. A key browser reads every node's own state machine and outlines the values that differ, so a partitioned minority falling behind is visible. |
+| Benchmark | Runs the closed-loop benchmark with chosen clients, read ratio, value size and duration, and charts throughput and p50/p95/p99 latency every 0.5 s. Faults injected during the run are marked on the charts. |
+| Scenarios | The guided demos below, with narration, pause, resume and single-step. |
+| Replay | Lists the session recordings (or opens a file) and replays one: a timeline slider scrubs through it and the cluster view, logs and timeline re-render that moment. |
+
+`.\scripts\dev.ps1` runs the cluster with the Vite dev server (hot reload, proxied to the gateway) for work on the dashboard.
+
+### Scenarios and recordings
+
 Five guided scenarios ship with the binary: a leader crash and re-election, a minority partition that cannot commit, Figure 8 of the Raft paper, a disruptive rejoin with PreVote off and on, and a wiped node catching up through a snapshot. Every session is recorded to `recordings\` as NDJSON, for replay. `raftscope gateway --peers ...` runs the gateway alone, for nodes started some other way.
+
+### From the terminal
 
 In another terminal:
 

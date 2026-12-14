@@ -1,0 +1,25 @@
+# The all-in-one cluster: five Raft nodes and the dashboard in one container.
+#
+#   docker compose -f deploy/docker-compose.yml up --build
+#
+# then open http://localhost:8080 (RAFTSCOPE_PORT=8090 picks another host
+# port). Data and recordings persist in the
+# raftscope-data volume; `docker compose -f deploy/docker-compose.yml down -v`
+# removes them.
+services:
+  raftscope:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: raftscope:local
+    # tini as PID 1 forwards "docker stop" to raftscope, which stops the
+    # nodes it started.
+    init: true
+    ports:
+      - "${RAFTSCOPE_PORT:-8080}:8080"
+    volumes:
+      - raftscope-data:/data
+    restart: unless-stopped
+
+volumes:
+  raftscope-data:

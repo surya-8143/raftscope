@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -283,6 +284,13 @@ func (s *Supervisor) StopAll(grace time.Duration) {
 	// A context's Done channel stays closed once the grace period is over,
 	// so every remaining process sees it (a time.After value is received
 	// only once).
+	if grace > 0 && runtime.GOOS != "windows" {
+		// Ask each node to stop. (On Windows a console's Ctrl+C reaches
+		// the nodes by itself, and there is no interrupt to send.)
+		for _, p := range procs {
+			p.cmd.Process.Signal(os.Interrupt)
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), grace)
 	defer cancel()
 	for _, p := range procs {

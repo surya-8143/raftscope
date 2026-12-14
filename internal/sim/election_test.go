@@ -83,7 +83,7 @@ func TestManyElections(t *testing.T) {
 func TestRPCCount(t *testing.T) {
 	const n = 3
 	c := newT(t, Options{N: n, Seed: 4})
-	leader := c.oneLeader()
+	c.oneLeader()
 
 	requests := func() int {
 		return c.MsgCount(raft.MsgVote, raft.MsgPreVote, raft.MsgApp, raft.MsgSnap, raft.MsgTimeoutNow)
@@ -103,7 +103,7 @@ loop:
 		if try > 0 {
 			c.Tick(300) // give the cluster time to settle
 		}
-		leader = c.oneLeader()
+		leader := c.oneLeader()
 		total1 := requests()
 
 		const iters = 10

@@ -145,6 +145,8 @@ What a browser has to judge is checked by hand (or by a script driving a real br
 
 A run of all ten on a 5-node cluster on one Windows laptop, on 2026-12-14, passed every check. In that run a new leader was seen 274 ms after the kill, the healed logs converged within 76 ms, and the lowest 0.5 s throughput sample after the kill was 1,956 ops/s, against 3,188 ops/s over the whole benchmark. These are single observations on a busy machine, not benchmarks; `raftscope bench` and docs/BENCHMARKS.md give measured numbers.
 
+The same ten checks also passed against the Docker image (`docker compose -f deploy/docker-compose.yml up`), on the same day.
+
 ## Does it catch bugs?
 
 A test suite that never fails proves little. To check that these tests catch real bugs, we planted bugs in the code one at a time, ran the tests, and restored the code:

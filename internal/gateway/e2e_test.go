@@ -565,7 +565,7 @@ func TestGatewayAPI(t *testing.T) {
 		cv := e.cluster()
 		f := follower(cv)
 		e.want(200, "POST", fmt.Sprintf("/api/chaos/wipe/%d", f), nil, nil)
-		cv = e.waitFor("the wiped node a voter again", 30*time.Second, func(cv *ClusterView) bool {
+		e.waitFor("the wiped node a voter again", 30*time.Second, func(cv *ClusterView) bool {
 			lead := node(cv, cv.Leader)
 			return lead != nil && slices.Contains(lead.Status.Voters, f) && caughtUp(cv, f)
 		})

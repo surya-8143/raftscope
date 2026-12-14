@@ -339,16 +339,6 @@ func (sr *scenarioRunner) stop() {
 	<-done
 }
 
-// wait blocks until the scenario playing (if any) ends.
-func (sr *scenarioRunner) wait() {
-	sr.mu.Lock()
-	done := sr.done
-	sr.mu.Unlock()
-	if done != nil {
-		<-done
-	}
-}
-
 type mark struct {
 	leader raft.NodeID
 	term   uint64

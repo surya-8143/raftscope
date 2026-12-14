@@ -57,7 +57,7 @@ A warmup (--warmup) runs first and is not counted: it waits out the first
 election and opens every connection.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
+			ctx, stop := signal.NotifyContext(cmd.Context(), stopSignals...)
 			defer stop()
 			out := cmd.OutOrStdout()
 

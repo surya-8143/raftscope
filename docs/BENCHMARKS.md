@@ -186,5 +186,9 @@ builds. On Linux, `make bench` runs one benchmark with the defaults.
 ## Not measured
 
 - Clusters on separate machines: every number here is over loopback.
+- Docker: in Docker Desktop on this laptop, where the volume lives on a
+  virtual disk, the dashboard's benchmark with 16 clients ran at 440 ops/s
+  during one checklist run. That was a single observation, not a
+  measurement of the matrix above.
 - Larger values, more keys, or read-only workloads.
 - A Prometheus `/metrics` endpoint (optional in the plan) was not built.

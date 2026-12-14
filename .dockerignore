@@ -1,0 +1,17 @@
+.git
+.github
+.claude
+.vscode
+.idea
+bin
+data
+recordings
+tmp
+bench-results
+web/node_modules
+web/dist
+internal/gateway/ui/dist/*
+!internal/gateway/ui/dist/.gitkeep
+test/linearizability/failures
+*.exe
+*.test

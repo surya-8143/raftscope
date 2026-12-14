@@ -84,7 +84,7 @@ func newNodeCmd() *cobra.Command {
 				return err
 			}
 			sig := make(chan os.Signal, 1)
-			signal.Notify(sig, os.Interrupt)
+			signal.Notify(sig, stopSignals...)
 			select {
 			case <-sig:
 				n.Stop()

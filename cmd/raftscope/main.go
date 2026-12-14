@@ -6,6 +6,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"syscall"
 
 	"github.com/spf13/cobra"
 )
@@ -37,3 +38,7 @@ func newRootCmd() *cobra.Command {
 	)
 	return root
 }
+
+// stopSignals end a command gracefully: Ctrl+C, and SIGTERM, which is what
+// "docker stop" sends.
+var stopSignals = []os.Signal{os.Interrupt, syscall.SIGTERM}

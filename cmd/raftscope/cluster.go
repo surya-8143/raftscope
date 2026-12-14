@@ -88,7 +88,7 @@ the nodes' logs. While it runs, type commands on its input:
 			}
 
 			sig := make(chan os.Signal, 1)
-			signal.Notify(sig, os.Interrupt)
+			signal.Notify(sig, stopSignals...)
 			quit := make(chan struct{})
 			var adm admins
 			defer adm.close()

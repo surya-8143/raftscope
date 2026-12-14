@@ -2,14 +2,62 @@
 
 **A replicated key-value database built on Raft consensus, written from scratch in Go, with a live visual chaos lab in the browser.**
 
-> Status: under construction. Done so far: Phase 0 (setup), Phase 1 (the pure Raft core with leader election and log replication, plus the deterministic simulator), Phase 2 (a crash-safe write-ahead log and crash recovery), Phase 3 (snapshots, log compaction and chunked snapshot transfer), Phase 4 (the key-value service over gRPC, with linearizable ReadIndex reads, exactly-once writes and a CLI), Phase 5 (PreVote, CheckQuorum, leadership transfer, single-server membership changes with learners, the Admin service with an event stream, and fault injection on every link), Phase 6 (a linearizability harness: real node processes are killed, partitioned and slowed down while clients run, and Porcupine checks every history), Phase 7 (the gateway: a REST and WebSocket API for the dashboard, session recordings and five guided scenarios), Phase 8 (the chaos-lab dashboard) and Phase 9 (the `raftscope bench` tool, proposal batching, pipelined AppendEntries and lazy commit records, measured in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)). See [docs/PLAN.md](docs/PLAN.md) for the full plan.
+![A five-node cluster in the dashboard: the leader is killed, the followers time out and elect a new leader, writes continue, and the old leader rejoins as a follower and catches up](docs/media/demo.gif)
+
+*The leader is killed with clocks running 5x slower: followers time out and send vote requests, a new leader takes over, writes keep committing, and the old leader comes back as a follower and catches up.*
 
 ## What it is
 
-- **Raft from scratch**: leader election, log replication, persistence, snapshots, PreVote, CheckQuorum, ReadIndex, leadership transfer and membership changes. No Raft library is used.
-- **Pure consensus core**: the Raft state machine has no goroutines, clocks, network or disk, so it can be tested deterministically.
-- **Verified**: a deterministic simulator checks Raft's safety invariants after every step, and Porcupine checks linearizability under randomized fault injection.
-- **Chaos lab**: a React dashboard shows elections, replication and commits live, and lets you crash nodes, partition the network and add latency or packet loss.
+- **Raft from scratch**, no consensus library: leader election, log replication, crash-safe persistence, snapshots with chunked InstallSnapshot, PreVote, CheckQuorum, linearizable ReadIndex reads, leadership transfer, and single-server membership changes with learners.
+- **A pure consensus core**: the Raft state machine has no goroutines, clocks, network or disk, so a simulator can run whole clusters deterministically from a seed.
+- **A key-value service** over gRPC: put, get, delete and compare-and-swap, exactly-once writes through client sessions, linearizable or stale reads.
+- **Verified two ways**: a deterministic simulator checks Raft's safety invariants after every step of thousands of randomized fault schedules, and [Porcupine](https://github.com/anishathalye/porcupine) checks that histories recorded against real node processes, under crashes, partitions and message loss, are linearizable.
+- **A chaos lab in the browser**: watch elections and replication message by message, crash and wipe nodes, partition the network, slow down links and clocks, run guided scenarios, benchmark under faults, and replay recorded sessions.
+- **One binary**: nodes, the local cluster supervisor, the gateway with the embedded dashboard, a KV client and a benchmark tool.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    ui["React dashboard"] -- "REST + WebSocket" --> gw["gateway"]
+    gw -- "Admin API, event streams" --> n1
+    gw -- "KV API" --> n1
+    cli["raftscope kv / bench"] -- "KV API (gRPC)" --> n1
+    subgraph cluster["5 raftscope node processes"]
+        n1["n1"] <--> n2["n2"]
+        n1 <--> n3["n3"]
+        n2 <--> n3
+        n4["n4"] <--> n1
+        n5["n5"] <--> n1
+    end
+    subgraph inside["inside each node"]
+        direction TB
+        drv["driver loop"] -- "Tick / Step / Propose" --> core["pure Raft core"]
+        core -- "Ready" --> drv
+        drv -- "1. persist (fsync)" --> wal[("WAL, snapshots")]
+        drv -- "2. send" --> net["gRPC transport<br/>+ fault injection"]
+        drv -- "3. apply" --> sm["KV state machine"]
+    end
+```
+
+The gateway talks to every node (only n1 is drawn). [docs/DESIGN.md](docs/DESIGN.md) explains the decisions behind this shape and their trade-offs.
+
+## Quick start
+
+With Docker:
+
+```sh
+docker compose -f deploy/docker-compose.yml up --build
+```
+
+From source (Go 1.27+, Node 20.19+), on Windows:
+
+```powershell
+.\scripts\build.ps1                       # builds the web UI and bin\raftscope.exe with the UI embedded
+.\bin\raftscope.exe cluster --fresh       # 5 nodes and the dashboard
+```
+
+On Linux or macOS: `make build`, then `bin/raftscope cluster --fresh`. Either way, open <http://localhost:8080>.
 
 ## Layout
 
@@ -34,16 +82,15 @@
 | `docs/` | plan, design, API, testing and benchmark docs |
 | `scripts/` | PowerShell helpers for Windows (`build`, `test`, `gen`, `dev`, `bench`) |
 
-## Building (work in progress)
-
-Requirements: Go 1.27+, Node 20.19+.
+## Development
 
 ```powershell
-.\scripts\build.ps1      # builds the web UI and bin\raftscope.exe
-.\scripts\test.ps1       # go vet + go test -race ./...
+.\scripts\test.ps1              # go vet + go test -race ./...
+.\scripts\test.ps1 -Web         # also typecheck, lint and build the web UI
+.\scripts\dev.ps1               # the cluster plus the Vite dev server with hot reload
 ```
 
-On Linux/macOS, use `make build` and `make test`.
+On Linux/macOS: `make test`, `make web-check`, `make sim`, `make lin`. CI (`.github/workflows/ci.yml`) runs go vet, staticcheck, the race-enabled tests, 200 simulator seeds, a short linearizability run, the web checks and a Docker build with a smoke test.
 
 ## Running a cluster
 
@@ -63,6 +110,8 @@ curl.exe -X POST http://localhost:8080/api/scenarios/1-leader-crash/play
 ### The dashboard
 
 Open <http://localhost:8080> once the cluster is up. It has five pages:
+
+![The cluster page: five nodes on a ring with the leader in green, heartbeat dots on the edges, the chaos panel on the right and every node's log below](docs/media/cluster.png)
 
 | Page | What it shows |
 |---|---|
@@ -160,6 +209,18 @@ go test -race ./internal/sim -run TestRandomizedSim -seeds=1000         # 1000 r
 go test ./internal/sim -run TestRandomizedSim -seed=42 -simtrace        # replay one seed with a full trace
 go test -race ./test/linearizability -long -timeout 180m                # 100 linearizability runs
 ```
+
+The last full verification, on 2026-12-14: 2,000 simulator seeds passed (6 million ticks, 61,844 crashes, 73,310 partitions, 4,837 membership changes), and 100 of 100 linearizability runs were linearizable (109,001 operations under 507 process kills, 213 partitions, 252 lossy links and 186 leadership transfers).
+
+## Documentation
+
+| Document | What it covers |
+|---|---|
+| [docs/DESIGN.md](docs/DESIGN.md) | key decisions and their trade-offs: pure core, Ready ordering, ReadIndex vs lease reads, PreVote and CheckQuorum, membership changes, snapshots, storage, transport |
+| [docs/TESTING.md](docs/TESTING.md) | the test layers, the invariants, the planted bugs, and the dashboard checklist |
+| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | measured throughput and latency, work per write, and how to reproduce them |
+| [docs/API.md](docs/API.md) | the gateway's REST and WebSocket API |
+| [docs/PLAN.md](docs/PLAN.md) | the build plan, phase by phase |
 
 ## License
 

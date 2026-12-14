@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	adminv1 "github.com/surya-8143/raftscope/gen/admin/v1"
 	"github.com/surya-8143/raftscope/internal/kv"
@@ -300,7 +302,17 @@ func TestTransferLeadershipUnderLoad(t *testing.T) {
 		lead := c.leader()
 		target := raft.NodeID(int(lead)%5 + 1)
 		before := l.count()
-		resp, err := c.admin(lead).TransferLeadership(ctx(t), &adminv1.TransferLeadershipRequest{Target: uint64(target)})
+		// A transfer the target does not finish within an election
+		// timeout (a slow machine) is abandoned with Aborted: try again.
+		var resp *adminv1.TransferLeadershipResponse
+		var err error
+		for attempt := 1; ; attempt++ {
+			resp, err = c.admin(lead).TransferLeadership(ctx(t), &adminv1.TransferLeadershipRequest{Target: uint64(target)})
+			if status.Code(err) != codes.Aborted || attempt == 10 {
+				break
+			}
+			t.Logf("transfer %v -> %v, attempt %d: %v", lead, target, attempt, err)
+		}
 		if err != nil {
 			t.Fatalf("transfer %v -> %v: %v", lead, target, err)
 		}

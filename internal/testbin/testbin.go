@@ -84,12 +84,23 @@ var (
 
 // ReservePorts finds n free consecutive ports and returns the first. They
 // stay reserved, for this test binary, until the test ends.
+//
+// The ports lie below the system's ephemeral range: a port in it may be
+// handed to an outgoing connection while its node is down, and the node
+// then cannot listen on it again when it restarts.
 func ReservePorts(t testing.TB, n int) int {
 	t.Helper()
 	portMu.Lock()
 	defer portMu.Unlock()
+	lo, hi := 20000, min(ephemeralStart(), 45000)-n
+	if hi-lo < 1000 {
+		lo, hi = 10000, ephemeralStart()-n
+	}
+	if hi-lo < 1000 { // an unusual setup: take our chances
+		lo, hi = 20000, 45000-n
+	}
 	for range 500 {
-		base := 20000 + rand.IntN(25000)
+		base := lo + rand.IntN(hi-lo)
 		ok := true
 		for p := base; p < base+n && ok; p++ {
 			if portUsed[p] {
@@ -120,6 +131,19 @@ func ReservePorts(t testing.TB, n int) int {
 	}
 	t.Fatalf("no %d free consecutive ports", n)
 	return 0
+}
+
+// ephemeralStart is the first port the system hands out to outgoing
+// connections: Linux says so in /proc; Windows, macOS and the BSDs use
+// 49152 by default.
+func ephemeralStart() int {
+	if b, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range"); err == nil {
+		var lo, hi int
+		if _, err := fmt.Sscan(string(b), &lo, &hi); err == nil && lo > 1024 {
+			return lo
+		}
+	}
+	return 49152
 }
 
 // Output collects processes' output in a file and watches it for signs

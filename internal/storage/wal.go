@@ -76,6 +76,8 @@ type wal struct {
 	bw   *bufio.Writer
 	size int64
 	buf  []byte
+	// syncs counts fsyncs of segment files (directory syncs excluded).
+	syncs uint64
 }
 
 // openWAL opens (or creates) the WAL in dir, replaying every record into fn
@@ -269,6 +271,7 @@ func (w *wal) sync() error {
 }
 
 func (w *wal) fsync(f *os.File) error {
+	w.syncs++
 	if w.noSync {
 		return nil
 	}

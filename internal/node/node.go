@@ -48,6 +48,12 @@ import (
 const (
 	DefaultTickInterval  = 10 * time.Millisecond
 	DefaultSnapshotEvery = 10000
+	// DefaultMaxInflightMsgs is how many AppendEntries the leader keeps in
+	// flight to one follower (pipelining). 1 would wait for each answer.
+	DefaultMaxInflightMsgs = 64
+	// DefaultInputsPerReady bounds the inputs (messages, proposals, reads)
+	// the driver takes before handling one Ready, with its one fsync.
+	DefaultInputsPerReady = 512
 	// MaxTimeDilation is the slowest the clock can be made to run.
 	MaxTimeDilation = 100
 )
@@ -74,7 +80,19 @@ type Config struct {
 	SnapshotEvery     uint64
 	SnapshotChunkSize uint64
 	MaxSizePerMsg     uint64
-	MaxInflightMsgs   int
+	// MaxInflightMsgs caps the AppendEntries in flight to one follower
+	// (default DefaultMaxInflightMsgs).
+	MaxInflightMsgs int
+	// NoProposalBatching proposes each write on its own instead of
+	// gathering the writes taken in one loop iteration into one append.
+	NoProposalBatching bool
+	// SyncCommit fsyncs a Ready whose only durable change is a higher
+	// commit index (see storage.Options.SyncCommit).
+	SyncCommit bool
+	// InputsPerReady bounds the inputs taken before each Ready (default
+	// DefaultInputsPerReady); 1 handles a Ready, and fsyncs, after every
+	// input.
+	InputsPerReady int
 	// MaxSessions bounds the client session table (kv.DefaultMaxSessions).
 	MaxSessions int
 
@@ -109,6 +127,11 @@ type Status struct {
 	LinkRules       map[raft.NodeID]transport.LinkRule
 	MessagesDropped uint64
 	EventsDropped   uint64
+	// Work counters since start, to measure what a write costs: Readies
+	// handled, WAL fsyncs, and AppendEntries sent that carried entries.
+	Readies     uint64
+	Fsyncs      uint64
+	AppendsSent uint64
 	// LogTail holds the last entries of the log (see StatusWithLog).
 	LogTail []raft.Entry
 }
@@ -147,11 +170,14 @@ type Node struct {
 	applied   uint64
 	snapIndex uint64
 	waiters   map[uint64]*proposal // writes waiting to apply, by log index
+	batch     []*proposal          // writes taken this iteration, not yet proposed
 	reads     map[uint64]*readRequest
 	confirmed []*readRequest // reads with a read index, waiting to apply
 	nextRead  uint64
 	snapsTook int
 	snapsGot  int
+	readies   uint64
+	appends   uint64
 }
 
 type proposal struct {
@@ -190,6 +216,12 @@ func Start(cfg Config, lis net.Listener) (*Node, error) {
 	if cfg.SnapshotEvery == 0 {
 		cfg.SnapshotEvery = DefaultSnapshotEvery
 	}
+	if cfg.MaxInflightMsgs <= 0 {
+		cfg.MaxInflightMsgs = DefaultMaxInflightMsgs
+	}
+	if cfg.InputsPerReady <= 0 {
+		cfg.InputsPerReady = DefaultInputsPerReady
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
@@ -214,7 +246,7 @@ func Start(cfg Config, lis net.Listener) (*Node, error) {
 		hbFrom:   map[raft.NodeID]bool{},
 	}
 
-	store, st, err := storage.Open(cfg.DataDir, storage.Options{NoSync: cfg.NoSync})
+	store, st, err := storage.Open(cfg.DataDir, storage.Options{NoSync: cfg.NoSync, SyncCommit: cfg.SyncCommit})
 	if err != nil {
 		return nil, fmt.Errorf("node: open storage: %w", err)
 	}
@@ -514,31 +546,34 @@ func (n *Node) run() {
 		case m := <-n.recvc:
 			n.step(m)
 		case p := <-n.propc:
-			n.propose(p)
+			n.queueProposal(p)
 		case rr := <-n.readc:
 			n.read(rr)
 		case f := <-n.ctlc:
+			n.flushProposals()
 			f()
 		case <-n.stopc:
 			return
 		}
 		// Take everything else that is already waiting, so that one Ready
-		// (and one fsync) covers it all.
+		// (and one fsync) covers it all: group commit.
 	drain:
-		for range 512 {
+		for range n.cfg.InputsPerReady - 1 {
 			select {
 			case m := <-n.recvc:
 				n.step(m)
 			case p := <-n.propc:
-				n.propose(p)
+				n.queueProposal(p)
 			case rr := <-n.readc:
 				n.read(rr)
 			case f := <-n.ctlc:
+				n.flushProposals()
 				f()
 			default:
 				break drain
 			}
 		}
+		n.flushProposals()
 		if n.core.HasReady() {
 			if err := n.handleReady(n.core.Ready()); err != nil {
 				n.err = err
@@ -558,6 +593,40 @@ func (n *Node) step(m raft.Message) {
 	}
 }
 
+// queueProposal takes a write. Writes are batched: those taken in one loop
+// iteration become consecutive entries, appended and sent to the followers
+// together by flushProposals. A configuration change goes on its own, after
+// the writes taken before it.
+func (n *Node) queueProposal(p *proposal) {
+	if p.cc != nil || n.cfg.NoProposalBatching {
+		n.flushProposals()
+		n.propose(p)
+		return
+	}
+	n.batch = append(n.batch, p)
+}
+
+// flushProposals proposes the batched writes as one append.
+func (n *Node) flushProposals() {
+	if len(n.batch) == 0 {
+		return
+	}
+	data := make([][]byte, len(n.batch))
+	for i, p := range n.batch {
+		data[i] = p.data
+	}
+	first, term, err := n.core.ProposeBatch(data)
+	for i, p := range n.batch {
+		if err != nil {
+			p.done <- writeResult{err: proposeError(err)}
+		} else {
+			n.wait(p, first+uint64(i), term)
+		}
+		n.batch[i] = nil
+	}
+	n.batch = n.batch[:0]
+}
+
 func (n *Node) propose(p *proposal) {
 	var index, term uint64
 	var err error
@@ -567,15 +636,24 @@ func (n *Node) propose(p *proposal) {
 		index, term, err = n.core.Propose(p.data)
 	}
 	if err != nil {
-		switch {
-		case errors.Is(err, raft.ErrNotLeader):
-			err = kv.ErrNotLeader
-		case errors.Is(err, raft.ErrTransferring):
-			err = kv.ErrBusy
-		}
-		p.done <- writeResult{err: err}
+		p.done <- writeResult{err: proposeError(err)}
 		return
 	}
+	n.wait(p, index, term)
+}
+
+func proposeError(err error) error {
+	switch {
+	case errors.Is(err, raft.ErrNotLeader):
+		return kv.ErrNotLeader
+	case errors.Is(err, raft.ErrTransferring):
+		return kv.ErrBusy
+	}
+	return err
+}
+
+// wait registers a proposed write to be answered once index applies.
+func (n *Node) wait(p *proposal, index, term uint64) {
 	p.index, p.term = index, term
 	if old := n.waiters[index]; old != nil {
 		// An earlier leadership of ours proposed at this index and the
@@ -623,6 +701,12 @@ func (n *Node) handleReady(rd raft.Ready) error {
 		n.learnAddress(e)
 	}
 	// 2. Send.
+	n.readies++
+	for _, m := range rd.Messages {
+		if m.Type == raft.MsgApp && len(m.Entries) > 0 {
+			n.appends++
+		}
+	}
 	n.trans.Send(rd.Messages)
 	// 3. Apply.
 	if s := rd.Snapshot; s != nil {
@@ -767,6 +851,9 @@ func (n *Node) status(tail int) Status {
 		Members:            n.sm.Members(),
 		LinkRules:          n.trans.Rules(),
 		EventsDropped:      n.evs.Dropped(),
+		Readies:            n.readies,
+		Fsyncs:             n.store.Syncs(),
+		AppendsSent:        n.appends,
 	}
 	for _, d := range n.trans.Dropped() {
 		s.MessagesDropped += d

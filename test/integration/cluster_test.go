@@ -19,7 +19,7 @@ import (
 )
 
 type cluster struct {
-	t     *testing.T
+	t     testing.TB
 	peers map[raft.NodeID]string
 	dirs  map[raft.NodeID]string
 	nodes map[raft.NodeID]*node.Node
@@ -34,7 +34,7 @@ func logger() *slog.Logger {
 }
 
 // newCluster starts n nodes. tune, if set, adjusts each node's config.
-func newCluster(t *testing.T, n int, tune func(*node.Config)) *cluster {
+func newCluster(t testing.TB, n int, tune func(*node.Config)) *cluster {
 	t.Helper()
 	c := &cluster{
 		t: t, tune: tune,
@@ -196,7 +196,7 @@ func (c *cluster) staleValue(cl *kv.Client, id raft.NodeID, key string) (string,
 	return string(resp.GetValue()), true
 }
 
-func ctx(t *testing.T) context.Context {
+func ctx(t testing.TB) context.Context {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	t.Cleanup(cancel)
 	return ctx

@@ -33,18 +33,7 @@ func newRootCmd() *cobra.Command {
 		newGatewayCmd(),
 		newClusterCmd(),
 		newKVCmd(),
-		notYet("bench", "Closed-loop benchmark against a cluster"),
+		newBenchCmd(),
 	)
 	return root
-}
-
-// notYet builds a placeholder subcommand; each one is replaced as its phase lands.
-func notYet(use, short string) *cobra.Command {
-	return &cobra.Command{
-		Use:   use,
-		Short: short,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			return fmt.Errorf("%s: not implemented yet", cmd.Name())
-		},
-	}
 }

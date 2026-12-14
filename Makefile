@@ -5,7 +5,7 @@ VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo de
 SEEDS     ?= 200
 UI_DIST   := internal/gateway/ui/dist
 
-.PHONY: all build web embed-ui gen vet test sim lin lin-long web-check docker clean
+.PHONY: all build web embed-ui gen vet test sim lin lin-long web-check bench docker clean
 
 all: build
 
@@ -44,6 +44,13 @@ web-check:
 	npm --prefix web run typecheck
 	npm --prefix web run lint
 	npm --prefix web run build
+
+# A quick benchmark on a fresh local 5-node cluster; scripts/bench.ps1 runs
+# the full matrix of docs/BENCHMARKS.md.
+bench:
+	mkdir -p bin
+	$(GO) build -o bin/raftscope ./cmd/raftscope
+	bin/raftscope bench --local 5 --clients 64 --duration 20s
 
 docker:
 	docker build -f deploy/Dockerfile -t raftscope:$(VERSION) .

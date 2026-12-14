@@ -31,6 +31,10 @@ func newNodeCmd() *cobra.Command {
 		preVote       bool
 		checkQuorum   bool
 		dilation      int
+		maxInflight   int
+		batch         bool
+		syncCommit    bool
+		inputs        int
 	)
 	cmd := &cobra.Command{
 		Use:   "node",
@@ -69,6 +73,8 @@ func newNodeCmd() *cobra.Command {
 				TickInterval: tick, SnapshotEvery: snapshotEvery,
 				PreVote: preVote, CheckQuorum: checkQuorum, TimeDilation: dilation,
 				NoSync: noSync, Logger: logger,
+				MaxInflightMsgs: maxInflight, NoProposalBatching: !batch,
+				SyncCommit: syncCommit, InputsPerReady: inputs,
 				// Admin.Crash kills the process: nothing is flushed or
 				// closed, as in a real crash.
 				OnCrash: func() { os.Exit(3) },
@@ -101,6 +107,12 @@ func newNodeCmd() *cobra.Command {
 	f.BoolVar(&preVote, "prevote", true, "check that an election can be won before starting it (thesis 9.6)")
 	f.BoolVar(&checkQuorum, "checkquorum", true, "step down as leader without contact to a majority (thesis 6.2)")
 	f.IntVar(&dilation, "time-dilation", 1, "slow the clock down this many times (1 to 100)")
+	// Performance switches; the defaults are the tuned settings, and the
+	// flags exist to measure what each one buys (docs/BENCHMARKS.md).
+	f.IntVar(&maxInflight, "max-inflight", node.DefaultMaxInflightMsgs, "AppendEntries in flight per follower (pipelining); 1 waits for each answer")
+	f.BoolVar(&batch, "batch-proposals", true, "append the writes taken in one loop iteration together, in one AppendEntries per follower")
+	f.BoolVar(&syncCommit, "sync-commit", false, "also fsync when only the commit index changed (by default it rides along with the next fsync)")
+	f.IntVar(&inputs, "inputs-per-ready", node.DefaultInputsPerReady, "inputs taken before each Ready and its one fsync (group commit); 1 fsyncs after every input")
 	cmd.MarkFlagRequired("id")
 	cmd.MarkFlagRequired("peers")
 	return cmd

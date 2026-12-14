@@ -342,18 +342,37 @@ func (r *Raft) stepLeader(m Message) {
 // returns the index and term the entry was assigned; the entry is committed
 // once it appears in Ready.CommittedEntries with that term.
 func (r *Raft) Propose(data []byte) (index, term uint64, err error) {
+	return r.ProposeBatch([][]byte{data})
+}
+
+// ProposeBatch appends several commands as consecutive entries and sends
+// them to the followers together, in one AppendEntries per follower
+// (split only by MaxSizePerMsg). It returns the index of the first entry
+// and the term; the i-th command is at first+i. Either every command is
+// appended or none is.
+func (r *Raft) ProposeBatch(data [][]byte) (first, term uint64, err error) {
 	if r.state != StateLeader {
 		return 0, 0, ErrNotLeader
 	}
 	if len(data) == 0 {
 		return 0, 0, ErrEmptyProposal
 	}
+	for _, d := range data {
+		if len(d) == 0 {
+			return 0, 0, ErrEmptyProposal
+		}
+	}
 	if r.leadTransferee != None {
 		return 0, 0, ErrTransferring
 	}
-	r.appendEntries(Entry{Type: EntryNormal, Data: data})
+	es := make([]Entry, len(data))
+	for i, d := range data {
+		es[i] = Entry{Type: EntryNormal, Data: d}
+	}
+	first = r.log.lastIndex() + 1
+	r.appendEntries(es...)
 	r.bcastAppend()
-	return r.log.lastIndex(), r.term, nil
+	return first, r.term, nil
 }
 
 // HasReady reports whether Ready would return any work.

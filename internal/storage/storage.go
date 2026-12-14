@@ -19,6 +19,12 @@ type Options struct {
 	// NoSync skips fsync. Only for tests and simulation, where a crash is
 	// modeled rather than real.
 	NoSync bool
+	// SyncCommit makes Save fsync when the only change is a higher commit
+	// index. By default such a record is written lazily: it becomes durable
+	// with the next fsync. Raft does not need the commit index to survive
+	// a crash (it is volatile state, relearned from the leader), so losing
+	// the latest one only means re-learning it.
+	SyncCommit bool
 }
 
 // State is what a node recovers on startup.
@@ -38,9 +44,10 @@ type State struct {
 //	wal/<seq>.wal    log entries, the commit index and snapshot markers
 //	snap/<index>.snap  the latest snapshot
 type Storage struct {
-	dir    string
-	noSync bool
-	wal    *wal
+	dir        string
+	noSync     bool
+	syncCommit bool
+	wal        *wal
 
 	term   uint64
 	vote   raft.NodeID
@@ -140,7 +147,7 @@ func Open(dir string, opts Options) (*Storage, State, error) {
 		return fail(err)
 	}
 	st.HardState = raft.HardState{Term: term, Vote: vote, Commit: commit}
-	s := &Storage{dir: dir, noSync: opts.NoSync, wal: w, term: term, vote: vote, commit: commit}
+	s := &Storage{dir: dir, noSync: opts.NoSync, syncCommit: opts.SyncCommit, wal: w, term: term, vote: vote, commit: commit}
 	return s, st, nil
 }
 
@@ -162,13 +169,13 @@ func (s *Storage) Save(hs raft.HardState, snap *raft.Snapshot, ents []raft.Entry
 			return err
 		}
 	}
-	dirty := false
+	mustSync := false
 	for _, e := range ents {
 		s.buf = encodeEntry(s.buf[:0], e)
 		if err := s.wal.append(recEntry, s.buf); err != nil {
 			return err
 		}
-		dirty = true
+		mustSync = true
 	}
 	if !hs.IsEmpty() && hs.Commit > s.commit {
 		s.buf = binary.LittleEndian.AppendUint64(s.buf[:0], hs.Commit)
@@ -176,13 +183,18 @@ func (s *Storage) Save(hs raft.HardState, snap *raft.Snapshot, ents []raft.Entry
 			return err
 		}
 		s.commit = hs.Commit
-		dirty = true
+		mustSync = mustSync || s.syncCommit
 	}
-	if !dirty {
+	if !mustSync {
+		// Nothing a peer or client may rely on: a buffered commit record
+		// rides along with the next fsync.
 		return nil
 	}
 	return s.wal.sync()
 }
+
+// Syncs returns how many times the WAL was fsynced since Open.
+func (s *Storage) Syncs() uint64 { return s.wal.syncs }
 
 // SaveSnapshot makes snap durable and compacts the log up to it. suffix
 // must hold every entry the node keeps after the snapshot (the core's log

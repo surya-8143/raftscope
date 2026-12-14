@@ -2,6 +2,7 @@ package storage
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -277,5 +278,66 @@ func TestEntryGapIsCorrupt(t *testing.T) {
 	s.Close()
 	if _, _, err := Open(dir, Options{}); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("Open = %v, want ErrCorrupt", err)
+	}
+}
+
+// crashCopy copies what is on disk in dir right now (not what is buffered
+// in memory) to a new directory, as if the process had crashed.
+func crashCopy(t *testing.T, dir string) string {
+	t.Helper()
+	dst := t.TempDir()
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(dir, path)
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, data, 0o644)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dst
+}
+
+func TestCommitOnlySaveIsLazy(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := open(t, dir, Options{})
+	save(t, s, raft.HardState{Term: 1, Vote: 1, Commit: 0}, entry(1, 1, ""), entry(2, 1, "a"))
+	base := s.Syncs()
+	save(t, s, raft.HardState{Term: 1, Vote: 1, Commit: 2})
+	if s.Syncs() != base {
+		t.Fatalf("a commit-only save fsynced (%d -> %d)", base, s.Syncs())
+	}
+	// A crash now loses the commit record, which Raft tolerates: the
+	// entries are durable and the commit index is relearned.
+	_, st := open(t, crashCopy(t, dir), Options{})
+	if len(st.Entries) != 2 || st.HardState.Commit != 0 {
+		t.Fatalf("after a crash: %d entries, commit %d; want 2 entries, commit 0", len(st.Entries), st.HardState.Commit)
+	}
+	// The next save with entries makes the commit record durable too.
+	save(t, s, raft.HardState{Term: 1, Vote: 1, Commit: 2}, entry(3, 1, "b"))
+	if s.Syncs() != base+1 {
+		t.Fatalf("syncs = %d, want %d", s.Syncs(), base+1)
+	}
+	_, st = open(t, crashCopy(t, dir), Options{})
+	if len(st.Entries) != 3 || st.HardState.Commit != 2 {
+		t.Fatalf("after the next fsync and a crash: %d entries, commit %d; want 3, 2", len(st.Entries), st.HardState.Commit)
+	}
+
+	// SyncCommit restores an fsync per commit-only save.
+	s2, _ := open(t, t.TempDir(), Options{SyncCommit: true})
+	save(t, s2, raft.HardState{Term: 1, Vote: 1}, entry(1, 1, ""))
+	before := s2.Syncs()
+	save(t, s2, raft.HardState{Term: 1, Vote: 1, Commit: 1})
+	if s2.Syncs() != before+1 {
+		t.Fatalf("with SyncCommit a commit-only save made %d fsyncs, want 1", s2.Syncs()-before)
 	}
 }

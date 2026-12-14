@@ -2,7 +2,7 @@
 
 **A replicated key-value database built on Raft consensus, written from scratch in Go, with a live visual chaos lab in the browser.**
 
-> Status: under construction. Done so far: Phase 0 (setup), Phase 1 (the pure Raft core with leader election and log replication, plus the deterministic simulator), Phase 2 (a crash-safe write-ahead log and crash recovery), Phase 3 (snapshots, log compaction and chunked snapshot transfer), Phase 4 (the key-value service over gRPC, with linearizable ReadIndex reads, exactly-once writes and a CLI), Phase 5 (PreVote, CheckQuorum, leadership transfer, single-server membership changes with learners, the Admin service with an event stream, and fault injection on every link), Phase 6 (a linearizability harness: real node processes are killed, partitioned and slowed down while clients run, and Porcupine checks every history), Phase 7 (the gateway: a REST and WebSocket API for the dashboard, session recordings and five guided scenarios) and Phase 8 (the chaos-lab dashboard). See [docs/PLAN.md](docs/PLAN.md) for the full plan.
+> Status: under construction. Done so far: Phase 0 (setup), Phase 1 (the pure Raft core with leader election and log replication, plus the deterministic simulator), Phase 2 (a crash-safe write-ahead log and crash recovery), Phase 3 (snapshots, log compaction and chunked snapshot transfer), Phase 4 (the key-value service over gRPC, with linearizable ReadIndex reads, exactly-once writes and a CLI), Phase 5 (PreVote, CheckQuorum, leadership transfer, single-server membership changes with learners, the Admin service with an event stream, and fault injection on every link), Phase 6 (a linearizability harness: real node processes are killed, partitioned and slowed down while clients run, and Porcupine checks every history), Phase 7 (the gateway: a REST and WebSocket API for the dashboard, session recordings and five guided scenarios), Phase 8 (the chaos-lab dashboard) and Phase 9 (the `raftscope bench` tool, proposal batching, pipelined AppendEntries and lazy commit records, measured in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)). See [docs/PLAN.md](docs/PLAN.md) for the full plan.
 
 ## What it is
 
@@ -32,7 +32,7 @@
 | `test/linearizability` | Porcupine linearizability checks of real node processes under randomized faults |
 | `web/` | React + TypeScript dashboard (Vite, Tailwind; charts and the cluster view are hand-written SVG) |
 | `docs/` | plan, design, API, testing and benchmark docs |
-| `scripts/` | PowerShell helpers for Windows (`build`, `test`, `gen`, `dev`) |
+| `scripts/` | PowerShell helpers for Windows (`build`, `test`, `gen`, `dev`, `bench`) |
 
 ## Building (work in progress)
 
@@ -112,6 +112,16 @@ Each node can also be started by hand. PreVote and CheckQuorum are on by default
 ```
 
 A new cluster starts from a committed first log entry that names the initial voters and their addresses, written by every initial node on its first start. A joining node has no such entry: it learns the configuration history from the leader's log or snapshot. Data directories from before Phase 5 lack this entry: such clusters still run, but to add nodes, start a new cluster with `--fresh`.
+
+## Benchmarking
+
+```powershell
+.\bin\raftscope.exe bench --local 5 --clients 64 --duration 20s
+```
+
+`raftscope bench` runs closed-loop clients (linearizable reads and writes through the log) against a cluster, and records latencies in HDR histograms. With `--local N` it starts a fresh N-node cluster of its own and removes it afterwards; without it, it targets `--endpoints`. Each run also measures how fast fsync is right before and after it, because on some machines that changes by itself. `.\scripts\bench.ps1` runs the full matrix of [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+On a laptop with an NVMe SSD, 5 local nodes that fsync every write served about 8,000 writes/s to 64 clients, with a p99 latency of about 15 ms, when the disk was in its fast state. The most important optimization is group commit (one fsync covers every input that is waiting); without it the same cluster served 929 writes/s. Proposal batching, pipelining and lazy commit records changed throughput by less than the spread between runs there, and lowered latency somewhat. [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has the tables, the method and how to reproduce them.
 
 ## How correctness is checked
 

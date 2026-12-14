@@ -1,6 +1,7 @@
 package raft
 
 import (
+	"errors"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -500,5 +501,47 @@ func TestVoteIsPersistedWithTheGrant(t *testing.T) {
 	rd = drain(c)
 	if rd.HardState.Vote != 1 || rd.HardState.Term != 1 || len(rd.Messages) != 2 {
 		t.Fatalf("candidate Ready: hard state %+v, %d messages", rd.HardState, len(rd.Messages))
+	}
+}
+
+func TestProposeBatchSendsOneAppend(t *testing.T) {
+	r, err := New(Config{ID: 1, Peers: peers3, MaxInflightMsgs: 4, Rand: rand.New(rand.NewPCG(1, 1))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	elect(t, r)
+	for _, id := range []NodeID{2, 3} {
+		step(t, r, Message{From: id, Type: MsgAppResp, Term: r.term, Index: r.log.lastIndex()})
+	}
+	drain(r)
+	last := r.log.lastIndex()
+	first, term, err := r.ProposeBatch([][]byte{[]byte("a"), []byte("b"), []byte("c")})
+	if err != nil || first != last+1 || term != r.term {
+		t.Fatalf("ProposeBatch = %d, %d, %v; want %d, %d, nil", first, term, err, last+1, r.term)
+	}
+	apps := map[NodeID]int{}
+	for _, m := range drain(r).Messages {
+		if m.Type != MsgApp {
+			continue
+		}
+		apps[m.To]++
+		if len(m.Entries) != 3 || m.Entries[0].Index != first || string(m.Entries[2].Data) != "c" {
+			t.Fatalf("append to %v carries %v, want the 3 entries from %d", m.To, m.Entries, first)
+		}
+	}
+	if apps[2] != 1 || apps[3] != 1 {
+		t.Fatalf("appends per follower = %v, want one each", apps)
+	}
+
+	// All or nothing: one empty command rejects the whole batch.
+	if _, _, err := r.ProposeBatch([][]byte{[]byte("d"), nil}); !errors.Is(err, ErrEmptyProposal) {
+		t.Fatalf("batch with an empty command: err = %v", err)
+	}
+	if r.log.lastIndex() != first+2 {
+		t.Fatalf("a rejected batch changed the log: last index %d", r.log.lastIndex())
+	}
+	f := newTestRaft(t, 2, peers3, nil, 0)
+	if _, _, err := f.ProposeBatch([][]byte{[]byte("x")}); !errors.Is(err, ErrNotLeader) {
+		t.Fatalf("follower ProposeBatch: err = %v", err)
 	}
 }

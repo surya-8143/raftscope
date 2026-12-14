@@ -11,6 +11,7 @@ coverage.*
 /data/
 /recordings/
 /tmp/
+/bench-results/
 *.wal
 *.snap
 

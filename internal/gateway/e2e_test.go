@@ -329,13 +329,25 @@ func TestGatewayAPI(t *testing.T) {
 			return true
 		})
 		e.want(200, "PUT", "/api/config", map[string]any{"time_dilation": 1}, nil)
+		e.waitFor("dilation 1 on every node", 5*time.Second, func(cv *ClusterView) bool {
+			for _, n := range cv.Nodes {
+				if n.Status == nil || n.Status.TimeDilation != 1 {
+					return false
+				}
+			}
+			return true
+		})
 	})
 
 	t.Run("kv", func(t *testing.T) {
 		e := e.with(t)
 		var res KVResult
 		e.want(200, "PUT", "/api/kv/color", "blue", &res)
-		cv := e.cluster()
+		// The view is polled: after an election (the time dilation just
+		// changed) it may not show the leader that took the write yet.
+		cv := e.waitFor("the leader that took the write", 5*time.Second, func(cv *ClusterView) bool {
+			return cv.Leader == res.Node
+		})
 		if res.Op != "put" || res.Node != cv.Leader || res.Index == 0 || res.Term == 0 || res.Pinned {
 			t.Fatalf("put %+v (leader %d)", res, cv.Leader)
 		}

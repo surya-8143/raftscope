@@ -283,7 +283,13 @@ loop:
 	}
 	wg.Wait()
 	end := time.Now()
-	if end.Sub(last) > cfg.Interval/10 {
+	// The last, partial interval is reported if it is long enough to mean
+	// something or if requests finished in it: the samples always add up
+	// to the totals.
+	rec.mu.Lock()
+	pending := rec.interval.TotalCount() > 0 || rec.intervalErrs > 0
+	rec.mu.Unlock()
+	if pending || end.Sub(last) > cfg.Interval/10 {
 		flush(end)
 	}
 	res.Seconds = end.Sub(start).Seconds()

@@ -444,6 +444,15 @@ func TestGatewayAPI(t *testing.T) {
 		if c != (Config{TimeDilation: 1, PreVote: true, CheckQuorum: true}) {
 			t.Fatalf("config %+v", c)
 		}
+		// Later subtests assume the defaults are back on every node.
+		e.waitFor("the defaults on every node", 5*time.Second, func(cv *ClusterView) bool {
+			for _, n := range cv.Nodes {
+				if s := n.Status; s == nil || !s.PreVote || !s.CheckQuorum || s.TimeDilation != 1 {
+					return false
+				}
+			}
+			return true
+		})
 	})
 
 	t.Run("transfer", func(t *testing.T) {

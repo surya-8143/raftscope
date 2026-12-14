@@ -218,6 +218,10 @@ func (a *admin) TransferLeadership(ctx context.Context, req *adminv1.TransferLea
 			return &adminv1.TransferLeadershipResponse{Leader: uint64(target), Term: s.Term}, nil
 		case s.State == raft.StateLeader && s.LeadTransferee == raft.None && s.Term == term:
 			return nil, status.Errorf(codes.Aborted, "transfer to %v abandoned: it did not take over within an election timeout", target)
+		case s.Term > term && s.Lead != raft.None && s.Lead != target:
+			// The target's election did not settle it: another server
+			// leads now. Without this the call would wait for ever.
+			return nil, status.Errorf(codes.Aborted, "transfer to %v abandoned: %v leads in term %d", target, s.Lead, s.Term)
 		}
 		if err := a.sleep(ctx); err != nil {
 			return nil, a.toStatus(err)

@@ -67,6 +67,10 @@ type Gateway struct {
 
 	scenarios *scenarioRunner
 	bench     *benchRunner
+
+	// pushMu orders the settings sent to nodes: a node that comes back
+	// while they change must not get the old ones after the new.
+	pushMu sync.Mutex
 }
 
 // New starts a gateway: it begins following the nodes at once.
@@ -216,6 +220,8 @@ func (g *Gateway) applyNode(ctx context.Context, id raft.NodeID) error {
 	if w == nil {
 		return nil
 	}
+	g.pushMu.Lock()
+	defer g.pushMu.Unlock()
 	g.mu.Lock()
 	rules := g.rulesFor(id)
 	cfg := g.config
@@ -340,6 +346,8 @@ func (g *Gateway) rulesFor(id raft.NodeID) []*adminv1.LinkRule {
 // applyNetwork pushes the network state to every node that answers.
 // Nodes that do not get it when they come back.
 func (g *Gateway) applyNetwork(ctx context.Context) error {
+	g.pushMu.Lock()
+	defer g.pushMu.Unlock()
 	var errs []error
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -446,6 +454,8 @@ func (g *Gateway) setConfig(ctx context.Context, u ConfigUpdate) error {
 	if u.TimeDilation != nil && (*u.TimeDilation < 1 || *u.TimeDilation > 100) {
 		return fmt.Errorf("%w: time dilation must be 1 to 100", errBadRequest)
 	}
+	g.pushMu.Lock()
+	defer g.pushMu.Unlock()
 	g.mu.Lock()
 	if u.TimeDilation != nil {
 		g.config.TimeDilation = u.TimeDilation
@@ -456,6 +466,7 @@ func (g *Gateway) setConfig(ctx context.Context, u ConfigUpdate) error {
 	if u.CheckQuorum != nil {
 		g.config.CheckQuorum = u.CheckQuorum
 	}
+	cfg := g.config
 	g.mu.Unlock()
 	var errs []error
 	for _, id := range g.procs.IDs() {
@@ -467,7 +478,7 @@ func (g *Gateway) setConfig(ctx context.Context, u ConfigUpdate) error {
 			continue
 		}
 		cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		_, err := w.admin.SetConfig(cctx, configRequest(u))
+		_, err := w.admin.SetConfig(cctx, configRequest(cfg))
 		cancel()
 		if err != nil && !w.lost(err) {
 			errs = append(errs, fmt.Errorf("%v: %w", id, err))

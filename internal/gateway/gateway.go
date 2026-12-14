@@ -239,6 +239,14 @@ func (g *Gateway) applyNode(ctx context.Context, id raft.NodeID) error {
 	return nil
 }
 
+// dilationOf is the time dilation c sets, 1 if it sets none.
+func dilationOf(c ConfigUpdate) uint32 {
+	if c.TimeDilation == nil {
+		return 1
+	}
+	return *c.TimeDilation
+}
+
 func configRequest(c ConfigUpdate) *adminv1.SetConfigRequest {
 	return &adminv1.SetConfigRequest{TimeDilation: c.TimeDilation, PreVote: c.PreVote, CheckQuorum: c.CheckQuorum}
 }
@@ -457,6 +465,7 @@ func (g *Gateway) setConfig(ctx context.Context, u ConfigUpdate) error {
 	g.pushMu.Lock()
 	defer g.pushMu.Unlock()
 	g.mu.Lock()
+	oldDilation := dilationOf(g.config)
 	if u.TimeDilation != nil {
 		g.config.TimeDilation = u.TimeDilation
 	}
@@ -468,8 +477,20 @@ func (g *Gateway) setConfig(ctx context.Context, u ConfigUpdate) error {
 	}
 	cfg := g.config
 	g.mu.Unlock()
+	// A follower whose clock runs faster than the leader's times out
+	// between heartbeats and starts an election. So the leader slows down
+	// last and speeds up first.
+	ids := g.procs.IDs()
+	if lead, _, err := g.leader(); err == nil {
+		ids = slices.DeleteFunc(ids, func(id raft.NodeID) bool { return id == lead })
+		if dilationOf(cfg) > oldDilation {
+			ids = append(ids, lead)
+		} else {
+			ids = append([]raft.NodeID{lead}, ids...)
+		}
+	}
 	var errs []error
-	for _, id := range g.procs.IDs() {
+	for _, id := range ids {
 		w := g.watcher(id)
 		if w == nil {
 			continue

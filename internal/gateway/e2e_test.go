@@ -61,7 +61,10 @@ func startEnv(t *testing.T, nodes int, holdScale float64) *env {
 		BasePort: testbin.ReservePorts(t, nodes+3), // room for added nodes
 		DataDir:  filepath.Join(dir, "data"),
 		Exe:      exe,
-		NodeArgs: []string{"--snapshot-every", "1000", "--log-level", "warn"},
+		// A longer tick than the default 10 ms: under -race on a busy CI
+		// machine, a pause of 150 ms would otherwise start an election in
+		// the middle of a check that needs a steady leader.
+		NodeArgs: []string{"--tick", "25ms", "--snapshot-every", "1000", "--log-level", "warn"},
 		Out:      out,
 	})
 	if err != nil {
@@ -162,6 +165,14 @@ func (e *env) cluster() *ClusterView {
 	var cv ClusterView
 	e.want(200, "GET", "/api/cluster", nil, &cv)
 	return &cv
+}
+
+// steady waits for a view with a leader and a follower.
+func (e *env) steady() *ClusterView {
+	e.t.Helper()
+	return e.waitFor("a leader and a follower", 10*time.Second, func(cv *ClusterView) bool {
+		return cv.Leader != 0 && follower(cv) != 0
+	})
 }
 
 func (e *env) waitFor(what string, timeout time.Duration, cond func(*ClusterView) bool) *ClusterView {
@@ -423,6 +434,7 @@ func TestGatewayAPI(t *testing.T) {
 
 		// A write pinned to a follower is refused, naming the leader.
 		var apiErr apiError
+		cv = e.steady()
 		e.want(409, "PUT", fmt.Sprintf("/api/kv/x?node=%d", follower(cv)), "v", &apiErr)
 		if apiErr.Leader != cv.Leader {
 			t.Fatalf("not-leader error %+v, leader %d", apiErr, cv.Leader)
@@ -469,7 +481,7 @@ func TestGatewayAPI(t *testing.T) {
 
 	t.Run("transfer", func(t *testing.T) {
 		e := e.with(t)
-		target := follower(e.cluster())
+		target := follower(e.steady())
 		var ok OK
 		e.want(200, "POST", "/api/cluster/transfer", map[string]any{"to": fmt.Sprintf("n%d", target)}, &ok)
 		if !ok.OK || ok.Node != target {

@@ -1,6 +1,6 @@
 # How RaftScope is tested
 
-Raft is easy to get almost right. The bugs that remain hide in rare interleavings: a crash between two writes, a message delayed past an election, a read answered by a leader that has just been replaced. Ordinary tests rarely produce these interleavings. RaftScope therefore checks correctness at four layers, and each layer catches bugs the others cannot. Every Go test runs with the race detector.
+Raft is easy to get almost right. The bugs that remain hide in rare interleavings: a crash between two writes, a message delayed past an election, a read answered by a leader that has just been replaced. Ordinary tests rarely produce these interleavings. RaftScope therefore checks correctness at four layers, plus end-to-end tests of the gateway,, and each layer catches bugs the others cannot. Every Go test runs with the race detector.
 
 | Layer | Where | What runs | What it is good at |
 |---|---|---|---|
@@ -8,6 +8,7 @@ Raft is easy to get almost right. The bugs that remain hide in rare interleaving
 | Deterministic simulator | `internal/sim` | whole clusters in one goroutine on a fake clock, thousands of seeded fault schedules | rare interleavings, checked against Raft's safety invariants after every step |
 | Integration tests | `test/integration` | 3- and 5-node clusters over real gRPC, in one process | the driver loop, transport, client library and Admin service |
 | Linearizability | `test/linearizability` | real `raftscope node` processes that are killed, partitioned and slowed down while clients run | everything a client can observe, end to end |
+| Gateway | `internal/gateway` | a real 3-node cluster behind the gateway's REST and WebSocket API, and a 5-node cluster playing every shipped scenario | the API the dashboard uses, and the claims each scenario narrates (its expectations must all hold) |
 
 ## Running the tests
 

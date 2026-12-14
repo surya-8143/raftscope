@@ -356,6 +356,19 @@ func (n *Node) exec(ctx context.Context, f func()) error {
 	}
 }
 
+// ListKeys reads up to limit keys starting with prefix from this node's
+// own state machine (a stale read), with the applied index it read them at.
+func (n *Node) ListKeys(ctx context.Context, prefix string, limit int) (kvs []kv.KV, more bool, applied uint64, total int, err error) {
+	err = n.exec(ctx, func() {
+		kvs, more = n.sm.Scan(prefix, limit)
+		for i := range kvs {
+			kvs[i].Value = slices.Clone(kvs[i].Value)
+		}
+		applied, total = n.applied, n.sm.Len()
+	})
+	return kvs, more, applied, total, err
+}
+
 // ID returns the node's ID.
 func (n *Node) ID() raft.NodeID { return n.cfg.ID }
 

@@ -11,6 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/surya-8143/raftscope/internal/gateway"
 	"github.com/surya-8143/raftscope/internal/node"
 	"github.com/surya-8143/raftscope/internal/raft"
 	"github.com/surya-8143/raftscope/internal/supervisor"
@@ -26,12 +27,14 @@ func newClusterCmd() *cobra.Command {
 		tick          time.Duration
 		snapshotEvery uint64
 		logLevel      string
+		gf            gatewayFlags
 	)
 	cmd := &cobra.Command{
 		Use:   "cluster",
-		Short: "Run a local cluster of N node processes",
-		Long: `Starts one "raftscope node" process per server on consecutive ports and
-prints their logs. While it runs, type commands on its input:
+		Short: "Run a local cluster: N node processes, the gateway and the dashboard",
+		Long: `Starts one "raftscope node" process per server on consecutive ports, and
+the gateway with the dashboard at http://localhost:8080 (--http). It prints
+the nodes' logs. While it runs, type commands on its input:
 
   kill <id>              kill a node's process (a crash)
   start <id>             start a stopped node again
@@ -75,6 +78,14 @@ prints their logs. While it runs, type commands on its input:
 				endpoints = append(endpoints, sup.Peers()[id])
 			}
 			sup.Printf("try: raftscope kv put hello world --endpoints %s", strings.Join(endpoints, ","))
+			if gf.http != "" {
+				stopGateway, err := startGateway(gf.options(gateway.Supervised(sup)), gf.http, sup.Printf)
+				if err != nil {
+					sup.StopAll(0)
+					return err
+				}
+				defer stopGateway()
+			}
 
 			sig := make(chan os.Signal, 1)
 			signal.Notify(sig, os.Interrupt)
@@ -97,14 +108,17 @@ prints their logs. While it runs, type commands on its input:
 		},
 	}
 	f := cmd.Flags()
-	f.IntVar(&nodes, "nodes", 3, "number of nodes")
+	f.IntVar(&nodes, "nodes", 5, "number of nodes")
 	f.StringVar(&host, "host", "127.0.0.1", "address the nodes listen on")
 	f.IntVar(&basePort, "base-port", 9001, "port of node 1; node i uses base-port+i-1")
 	f.StringVar(&dataDir, "data-dir", "data", "directory holding one data directory per node")
 	f.BoolVar(&fresh, "fresh", false, "delete the data directory first")
 	f.DurationVar(&tick, "tick", node.DefaultTickInterval, "length of one Raft clock tick")
-	f.Uint64Var(&snapshotEvery, "snapshot-every", node.DefaultSnapshotEvery, "applied entries between snapshots")
+	// Snapshots every 1000 entries, not the node's default, so that
+	// compaction shows up in the dashboard after a short while.
+	f.Uint64Var(&snapshotEvery, "snapshot-every", 1000, "applied entries between snapshots")
 	f.StringVar(&logLevel, "log-level", "info", "node log level: debug, info, warn or error")
+	gf.register(cmd)
 	return cmd
 }
 

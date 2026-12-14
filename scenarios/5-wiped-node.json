@@ -1,0 +1,15 @@
+{
+  "title": "Wiped node catches up via snapshot",
+  "description": "Write enough for the servers to compact their logs, then replace a follower's disk. The leader no longer has the old entries, so it sends the follower a snapshot (InstallSnapshot), then the entries after it.",
+  "steps": [
+    {"action": "reset", "say": "Five servers. Each one compacts its log into a snapshot once enough entries are applied (every 1000 in `raftscope cluster`), and discards the entries the snapshot covers."},
+    {"action": "fill", "count": 1500, "timeout": 120, "say": "Write 1500 keys, enough for every server to take a snapshot."},
+    {"action": "wait", "until": "snapshot", "timeout": 30, "say": "The leader has compacted its log: its oldest entries are gone; only the snapshot holds them."},
+    {"action": "pick", "node": "follower", "as": "victim", "hold": 0},
+    {"action": "wipe", "node": "$victim", "timeout": 90, "say": "Replace a follower's disk. Restarting a voter with an empty disk would be unsafe: it has forgotten its vote and the entries it acknowledged. So the gateway removes it from the configuration, deletes its data, starts it empty, and adds it back as a learner, which is promoted to voter once it has caught up."},
+    {"action": "say", "say": "The empty server needed entries the leader had already discarded, so the leader sent its snapshot instead, in chunks (InstallSnapshot), and then the entries after it."},
+    {"action": "wait", "until": "caught_up", "node": "$victim", "timeout": 30},
+    {"action": "expect", "node": "$victim", "snapshot_installed": true, "role": "follower"},
+    {"action": "get", "node": "$victim", "key": "fill-00042", "consistency": "stale", "expect_value": "value 42", "say": "Its own copy of the data is complete again: a local read of one of the first keys works."}
+  ]
+}

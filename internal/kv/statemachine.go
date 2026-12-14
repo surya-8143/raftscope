@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"google.golang.org/protobuf/proto"
 
@@ -161,6 +162,34 @@ func nonNil(b []byte) []byte {
 func (s *StateMachine) Get(key string) ([]byte, bool) {
 	v, ok := s.data[key]
 	return v, ok
+}
+
+// KV is a key and its value.
+type KV struct {
+	Key   string
+	Value []byte
+}
+
+// Scan returns up to limit keys starting with prefix (every one if limit
+// is 0), in key order, and whether more keys match. The returned values
+// must not be modified.
+func (s *StateMachine) Scan(prefix string, limit int) ([]KV, bool) {
+	var keys []string
+	for k := range s.data {
+		if strings.HasPrefix(k, prefix) {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	more := limit > 0 && len(keys) > limit
+	if more {
+		keys = keys[:limit]
+	}
+	out := make([]KV, len(keys))
+	for i, k := range keys {
+		out[i] = KV{Key: k, Value: s.data[k]}
+	}
+	return out, more
 }
 
 // Len returns the number of keys.

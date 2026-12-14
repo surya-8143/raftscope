@@ -27,6 +27,7 @@ const (
 	AdminService_AddNode_FullMethodName            = "/admin.v1.AdminService/AddNode"
 	AdminService_RemoveNode_FullMethodName         = "/admin.v1.AdminService/RemoveNode"
 	AdminService_Crash_FullMethodName              = "/admin.v1.AdminService/Crash"
+	AdminService_ListKeys_FullMethodName           = "/admin.v1.AdminService/ListKeys"
 )
 
 // AdminServiceClient is the client API for AdminService service.
@@ -63,6 +64,10 @@ type AdminServiceClient interface {
 	RemoveNode(ctx context.Context, in *RemoveNodeRequest, opts ...grpc.CallOption) (*RemoveNodeResponse, error)
 	// Crash stops the node at once, as if its process were killed.
 	Crash(ctx context.Context, in *CrashRequest, opts ...grpc.CallOption) (*CrashResponse, error)
+	// ListKeys returns keys and values from this node's own state machine,
+	// in key order. It is a local (stale) read: on a node cut off from the
+	// leader it shows how far behind that node is.
+	ListKeys(ctx context.Context, in *ListKeysRequest, opts ...grpc.CallOption) (*ListKeysResponse, error)
 }
 
 type adminServiceClient struct {
@@ -162,6 +167,16 @@ func (c *adminServiceClient) Crash(ctx context.Context, in *CrashRequest, opts .
 	return out, nil
 }
 
+func (c *adminServiceClient) ListKeys(ctx context.Context, in *ListKeysRequest, opts ...grpc.CallOption) (*ListKeysResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListKeysResponse)
+	err := c.cc.Invoke(ctx, AdminService_ListKeys_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // AdminServiceServer is the server API for AdminService service.
 // All implementations must embed UnimplementedAdminServiceServer
 // for forward compatibility.
@@ -196,6 +211,10 @@ type AdminServiceServer interface {
 	RemoveNode(context.Context, *RemoveNodeRequest) (*RemoveNodeResponse, error)
 	// Crash stops the node at once, as if its process were killed.
 	Crash(context.Context, *CrashRequest) (*CrashResponse, error)
+	// ListKeys returns keys and values from this node's own state machine,
+	// in key order. It is a local (stale) read: on a node cut off from the
+	// leader it shows how far behind that node is.
+	ListKeys(context.Context, *ListKeysRequest) (*ListKeysResponse, error)
 	mustEmbedUnimplementedAdminServiceServer()
 }
 
@@ -229,6 +248,9 @@ func (UnimplementedAdminServiceServer) RemoveNode(context.Context, *RemoveNodeRe
 }
 func (UnimplementedAdminServiceServer) Crash(context.Context, *CrashRequest) (*CrashResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Crash not implemented")
+}
+func (UnimplementedAdminServiceServer) ListKeys(context.Context, *ListKeysRequest) (*ListKeysResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListKeys not implemented")
 }
 func (UnimplementedAdminServiceServer) mustEmbedUnimplementedAdminServiceServer() {}
 func (UnimplementedAdminServiceServer) testEmbeddedByValue()                      {}
@@ -388,6 +410,24 @@ func _AdminService_Crash_Handler(srv interface{}, ctx context.Context, dec func(
 	return interceptor(ctx, in, info, handler)
 }
 
+func _AdminService_ListKeys_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListKeysRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AdminServiceServer).ListKeys(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AdminService_ListKeys_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AdminServiceServer).ListKeys(ctx, req.(*ListKeysRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // AdminService_ServiceDesc is the grpc.ServiceDesc for AdminService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -422,6 +462,10 @@ var AdminService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Crash",
 			Handler:    _AdminService_Crash_Handler,
+		},
+		{
+			MethodName: "ListKeys",
+			Handler:    _AdminService_ListKeys_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

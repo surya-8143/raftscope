@@ -474,7 +474,7 @@ func (r *run) save(info porcupine.LinearizationInfo, ch *chaos, problems []strin
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s\n\nproblems:\n  %s\n\noperations: %s\n", r.desc, strings.Join(problems, "\n  "), r.describeCounts())
 	fmt.Fprintf(&b, "\nchaos (%s):\n  %s\n", describeCounts(ch.counts), strings.Join(ch.events, "\n  "))
-	if data, err := os.ReadFile(r.c.out.path); err == nil {
+	if data, err := os.ReadFile(r.c.out.Path()); err == nil {
 		fmt.Fprintf(&b, "\nnode output:\n%s", data)
 	}
 	if err := os.WriteFile(base+".log", []byte(b.String()), 0o644); err != nil {

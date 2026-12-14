@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"testing"
 
 	kvv1 "github.com/surya-8143/raftscope/gen/kv/v1"
@@ -231,5 +232,38 @@ func TestMembersAddressBook(t *testing.T) {
 	}
 	if _, err := DecodeAddresses([]byte{5}); err == nil {
 		t.Fatal("decoded a truncated address book")
+	}
+}
+
+func TestScan(t *testing.T) {
+	a := &applier{t: t, sm: NewStateMachine(0)}
+	for _, k := range []string{"b/2", "a", "b/1", "c", "b/3", "b"} {
+		a.apply(put(nil, k, "v-"+k))
+	}
+	keys := func(kvs []KV) []string {
+		var out []string
+		for _, e := range kvs {
+			out = append(out, e.Key)
+		}
+		return out
+	}
+	kvs, more := a.sm.Scan("", 0)
+	if got := keys(kvs); !slices.Equal(got, []string{"a", "b", "b/1", "b/2", "b/3", "c"}) || more {
+		t.Fatalf("Scan all = %v, more %v", got, more)
+	}
+	if string(kvs[2].Value) != "v-b/1" {
+		t.Fatalf("value %q", kvs[2].Value)
+	}
+	if got, more := a.sm.Scan("b/", 0); !slices.Equal(keys(got), []string{"b/1", "b/2", "b/3"}) || more {
+		t.Fatalf("Scan b/ = %v, more %v", keys(got), more)
+	}
+	if got, more := a.sm.Scan("b", 2); !slices.Equal(keys(got), []string{"b", "b/1"}) || !more {
+		t.Fatalf("Scan b limit 2 = %v, more %v", keys(got), more)
+	}
+	if got, more := a.sm.Scan("b/", 3); len(got) != 3 || more {
+		t.Fatalf("Scan b/ limit 3 = %v, more %v", keys(got), more)
+	}
+	if got, _ := a.sm.Scan("zzz", 0); len(got) != 0 {
+		t.Fatalf("Scan zzz = %v", keys(got))
 	}
 }

@@ -45,6 +45,9 @@ type Supervisor struct {
 	// --join and wait to be added to the configuration.
 	joiners map[raft.NodeID]bool
 	procs   map[raft.NodeID]*proc
+	// maxID is the highest ID ever used: AddNode never reuses the ID of a
+	// node that was removed and forgotten.
+	maxID raft.NodeID
 }
 
 type proc struct {
@@ -78,6 +81,7 @@ func New(opts Options) (*Supervisor, error) {
 	for i := 1; i <= opts.Nodes; i++ {
 		s.peers[raft.NodeID(i)] = fmt.Sprintf("%s:%d", opts.Host, opts.BasePort+i-1)
 	}
+	s.maxID = raft.NodeID(opts.Nodes)
 	return s, nil
 }
 
@@ -110,8 +114,8 @@ func (s *Supervisor) idsLocked() []raft.NodeID {
 func (s *Supervisor) AddNode() (raft.NodeID, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ids := s.idsLocked()
-	id := ids[len(ids)-1] + 1
+	s.maxID++
+	id := s.maxID
 	addr := fmt.Sprintf("%s:%d", s.opts.Host, s.opts.BasePort+int(id)-1)
 	s.peers[id] = addr
 	s.joiners[id] = true
@@ -202,6 +206,59 @@ func (s *Supervisor) Kill(id raft.NodeID) error {
 	}
 	<-p.exited
 	return nil
+}
+
+// Wipe deletes a stopped node's data directory, as if its disk had been
+// replaced. Its next start joins the cluster as a new server (--join), so
+// remove it from the configuration first and add it again once it runs:
+// a voter that comes back empty has forgotten its vote and its log, which
+// can lose committed entries.
+func (s *Supervisor) Wipe(id raft.NodeID) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.peers[id]; !ok {
+		return fmt.Errorf("supervisor: no node %v", id)
+	}
+	if p := s.procs[id]; p != nil && !p.done() {
+		return fmt.Errorf("supervisor: %v is running", id)
+	}
+	var err error
+	for range 20 {
+		// A just-killed process may hold its files a moment longer.
+		if err = os.RemoveAll(s.DataDir(id)); err == nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err != nil {
+		return err
+	}
+	s.joiners[id] = true
+	return nil
+}
+
+// Forget drops a stopped node from the cluster, once it has been removed
+// from the configuration. Its data directory stays.
+func (s *Supervisor) Forget(id raft.NodeID) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.peers[id]; !ok {
+		return fmt.Errorf("supervisor: no node %v", id)
+	}
+	if p := s.procs[id]; p != nil && !p.done() {
+		return fmt.Errorf("supervisor: %v is running", id)
+	}
+	delete(s.peers, id)
+	delete(s.joiners, id)
+	delete(s.procs, id)
+	return nil
+}
+
+// Addr returns node id's address.
+func (s *Supervisor) Addr(id raft.NodeID) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.peers[id]
 }
 
 // PID returns node id's process ID, or 0 if it is not running.

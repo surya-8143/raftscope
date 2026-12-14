@@ -357,6 +357,22 @@ func (a *admin) Crash(ctx context.Context, _ *adminv1.CrashRequest) (*adminv1.Cr
 
 // --- conversions ---
 
+func (a *admin) ListKeys(ctx context.Context, req *adminv1.ListKeysRequest) (*adminv1.ListKeysResponse, error) {
+	limit := int(req.GetLimit())
+	if limit == 0 {
+		limit = 100
+	}
+	kvs, more, applied, total, err := a.n.ListKeys(ctx, req.GetPrefix(), min(limit, 10000))
+	if err != nil {
+		return nil, a.toStatus(err)
+	}
+	resp := &adminv1.ListKeysResponse{Truncated: more, Applied: applied, Keys: uint64(total)}
+	for _, e := range kvs {
+		resp.Entries = append(resp.Entries, &adminv1.KeyValue{Key: e.Key, Value: e.Value})
+	}
+	return resp, nil
+}
+
 func roleToProto(s raft.StateType) adminv1.Role {
 	switch s {
 	case raft.StateFollower:

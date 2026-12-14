@@ -12,13 +12,11 @@ package linearizability
 
 import (
 	"flag"
-	"fmt"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"runtime"
-	"sync"
 	"testing"
+
+	"github.com/surya-8143/raftscope/internal/testbin"
 )
 
 var (
@@ -38,59 +36,11 @@ const (
 	longRuns  = 100
 )
 
-var (
-	buildOnce sync.Once
-	buildDir  string
-	nodeExe   string
-	buildErr  error
-)
-
 func TestMain(m *testing.M) {
 	flag.Parse()
 	code := m.Run()
-	if buildDir != "" {
-		os.RemoveAll(buildDir)
-	}
+	testbin.Cleanup()
 	os.Exit(code)
-}
-
-// raftscopeBinary builds cmd/raftscope once per test binary, with the race
-// detector when the tests have it, and returns its path.
-func raftscopeBinary(t *testing.T) string {
-	t.Helper()
-	buildOnce.Do(func() {
-		buildDir, buildErr = os.MkdirTemp("", "raftscope-lin-")
-		if buildErr != nil {
-			return
-		}
-		exe := filepath.Join(buildDir, "raftscope")
-		if runtime.GOOS == "windows" {
-			exe += ".exe"
-		}
-		args := []string{"build", "-o", exe}
-		if raceEnabled {
-			args = append(args, "-race")
-		}
-		args = append(args, "github.com/surya-8143/raftscope/cmd/raftscope")
-		cmd := exec.Command(goTool(), args...)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			buildErr = fmt.Errorf("go %v: %v\n%s", args, err, out)
-			return
-		}
-		nodeExe = exe
-	})
-	if buildErr != nil {
-		t.Fatal(buildErr)
-	}
-	return nodeExe
-}
-
-func goTool() string {
-	if p, err := exec.LookPath("go"); err == nil {
-		return p
-	}
-	return filepath.Join(runtime.GOROOT(), "bin", "go")
 }
 
 func numRuns() int {

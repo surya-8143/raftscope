@@ -1,0 +1,25 @@
+{
+  "title": "Disruptive rejoin with PreVote off vs on",
+  "description": "A follower that loses its network keeps starting elections in higher and higher terms; when it comes back, its term forces a healthy leader to step down. PreVote (thesis section 9.6) stops this.",
+  "steps": [
+    {"action": "reset", "config": {"pre_vote": false, "check_quorum": false}, "say": "PreVote and CheckQuorum are off. One follower is about to lose its network connection."},
+    {"action": "pick", "node": "follower", "as": "lonely", "hold": 0},
+    {"action": "mark", "as": "before", "hold": 0},
+    {"action": "isolate", "node": "$lonely", "say": "Cut one follower off. It stops hearing heartbeats, times out and starts an election it cannot win; then again and again, each time in a higher term.", "hold": 0},
+    {"action": "wait", "until": "term_above", "node": "$lonely", "mark": "before", "by": 3, "timeout": 20},
+    {"action": "say", "say": "Its term has run ahead of the rest of the cluster, which kept working normally.", "hold": 2},
+    {"action": "mark", "as": "healed", "hold": 0},
+    {"action": "heal", "say": "Reconnect it. Its higher term reaches the leader, which must step down: the cluster stops for an election that nobody needed."},
+    {"action": "wait", "until": "leader", "timeout": 20},
+    {"action": "expect", "term_changed": true, "mark": "healed", "say": "The cluster's term jumped: the rejoining server disrupted a healthy leader."},
+    {"action": "config", "config": {"pre_vote": true}, "say": "Now turn PreVote on, and do the same again."},
+    {"action": "wait", "until": "leader", "timeout": 20, "hold": 0},
+    {"action": "pick", "node": "follower", "as": "lonely2", "hold": 0},
+    {"action": "mark", "as": "before2", "hold": 0},
+    {"action": "isolate", "node": "$lonely2", "say": "Cut a follower off again. Before a real election it now asks for pre-votes: they carry the next term but change no one's term. Without a majority of answers it never increments its own.", "hold": 4},
+    {"action": "expect", "node": "$lonely2", "term_changed": false, "mark": "before2", "say": "Its term has not moved."},
+    {"action": "heal", "say": "Reconnect it. It hears the leader's heartbeats, in its own term, and simply follows.", "hold": 3},
+    {"action": "expect", "leader_changed": false, "term_changed": false, "mark": "before2", "say": "No election, no disruption. With CheckQuorum on as well, followers also ignore vote requests while they hear from a leader."},
+    {"action": "config", "config": {"check_quorum": true}, "hold": 0}
+  ]
+}

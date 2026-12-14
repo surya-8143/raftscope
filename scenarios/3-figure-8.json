@@ -1,0 +1,28 @@
+{
+  "title": "Figure 8 from the paper",
+  "description": "Walks through Figure 8 of the Raft paper with real processes, in slow motion: an entry from an old term reaches a majority, and only an entry of the leader's own term can commit it. A leader that counted copies of old entries could lose committed data.",
+  "steps": [
+    {"action": "reset", "config": {"pre_vote": false, "check_quorum": false}, "say": "Figure 8 of the Raft paper shows why a leader must not commit an entry from an earlier term just because a majority stores it. PreVote and CheckQuorum are off, as in the paper."},
+    {"action": "transfer", "node": "n1", "as": "S1", "say": "Make n1 the leader: it plays S1 in the figure."},
+    {"action": "config", "config": {"time_dilation": 30}, "say": "Slow every clock down 30 times: a heartbeat every 1.5 seconds, elections after 4.5 to 9 seconds without one.", "hold": 1},
+    {"action": "links", "rules": [{"from": "$S1", "to": "n3", "block": true}, {"from": "$S1", "to": "n4", "block": true}, {"from": "$S1", "to": "n5", "block": true}], "say": "(a) Block S1's messages to n3, n4 and n5: only n2 hears from it.", "hold": 0},
+    {"action": "put", "node": "$S1", "key": "x", "value": "written by S1", "expect": "fail", "timeout": 1, "say": "Write x to S1. It appends the entry and replicates it to n2 only: two of five, so it is not committed.", "hold": 0},
+    {"action": "kill", "node": "$S1", "say": "S1 crashes, with x on itself and n2.", "hold": 0.5},
+    {"action": "partition", "groups": [["n2"], ["others"]], "hold": 0},
+    {"action": "links", "rules": [{"from": "n3", "to": "*", "delay_ms": 800}, {"from": "n4", "to": "*", "delay_ms": 800}, {"from": "n5", "to": "*", "delay_ms": 800}], "say": "(b) Cut n2 off, and hold back every message n3, n4 and n5 send for 0.8 seconds. They will elect one of themselves; call it S5.", "hold": 0},
+    {"action": "wait", "until": "leader", "among": ["n3", "n4", "n5"], "as": "S5", "timeout": 90, "hold": 0},
+    {"action": "kill", "node": "$S5", "say": "S5 won with the votes of the other two, in a newer term, and appended its first entry at the same index as x. It crashes before that entry, held back by the delay, reaches anyone.", "hold": 1},
+    {"action": "heal", "say": "Reconnect everything. S5 stays down.", "hold": 0.5},
+    {"action": "restart", "node": "$S1", "say": "(c) Restart S1."},
+    {"action": "wait", "until": "leader", "among": ["$S1", "n2"], "timeout": 60, "say": "S1 and n2 have the most up-to-date logs of the running servers, so one of them wins the next election."},
+    {"action": "transfer", "node": "$S1", "timeout": 30, "say": "Make sure S1 leads. The leader replicates x, an entry of an older term, to the others: now a majority stores x."},
+    {"action": "wait", "until": "caught_up", "timeout": 30, "hold": 1},
+    {"action": "say", "say": "(d) Had S1 counted the copies of x and declared it committed, S5 could still win an election, because its last entry has a newer term than x, and overwrite x everywhere: a committed entry would be lost. Raft forbids this: a leader counts copies only of entries from its own term.", "hold": 6},
+    {"action": "say", "say": "(e) S1 commits x the safe way: its own first entry of the current term went out together with x, and committing it commits everything before it.", "hold": 4},
+    {"action": "get", "key": "x", "expect_value": "written by S1", "say": "So x is committed, although the client's write timed out: a timeout means the outcome is unknown, not that the write failed."},
+    {"action": "restart", "node": "$S5", "say": "Restart S5. Its last entry is newer than x, but S1's entry of the current term is newer still: S5 cannot win an election, and its stray entry is overwritten."},
+    {"action": "wait", "until": "caught_up", "node": "$S5", "timeout": 60},
+    {"action": "expect", "node": "$S5", "role": "follower"},
+    {"action": "config", "config": {"time_dilation": 1, "pre_vote": true, "check_quorum": true}, "say": "Back to normal speed, with PreVote and CheckQuorum on. The unit test TestLeaderCommitsOnlyEntriesFromItsTerm replays the exact case of the figure, and the simulator explores many more like it."}
+  ]
+}

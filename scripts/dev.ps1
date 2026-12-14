@@ -21,7 +21,9 @@ try {
     }
     finally {
         if ($cluster -and -not $cluster.HasExited) {
-            Stop-Process -Id $cluster.Id -Force
+            # /T takes the node processes too: Windows does not end a
+            # child when its parent is killed.
+            taskkill /PID $cluster.Id /T /F | Out-Null
         }
     }
 }

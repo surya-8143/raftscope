@@ -30,7 +30,7 @@ func newRootCmd() *cobra.Command {
 	}
 	root.AddCommand(
 		newNodeCmd(),
-		notYet("gateway", "Run the HTTP/WebSocket gateway and dashboard"),
+		newGatewayCmd(),
 		newClusterCmd(),
 		newKVCmd(),
 		notYet("bench", "Closed-loop benchmark against a cluster"),

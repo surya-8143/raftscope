@@ -1,0 +1,17 @@
+{
+  "title": "Leader crash and re-election",
+  "description": "Kill the leader while a client writes. The followers miss its heartbeats, one of them wins an election in a higher term, and the writes go on. The old leader comes back as a follower and catches up.",
+  "steps": [
+    {"action": "reset", "say": "Five servers, one leader. The leader sends heartbeats; each follower restarts its election timer whenever one arrives."},
+    {"action": "wait", "until": "leader", "as": "old", "hold": 0},
+    {"action": "mark", "as": "before", "hold": 0},
+    {"action": "load", "seconds": 30, "rate": 20, "say": "A client writes 20 keys a second. The leader appends each write to its log, replicates it, and commits it once a majority has stored it.", "hold": 3},
+    {"action": "kill", "node": "$old", "say": "Kill the leader's process. The heartbeats stop.", "hold": 0},
+    {"action": "wait", "until": "leader", "except": ["$old"], "as": "new", "timeout": 15, "say": "The first follower whose election timer runs out first checks with a pre-vote that it could win, then becomes a candidate in a new term and asks the others for their votes."},
+    {"action": "expect", "leader_changed": true, "term_changed": true, "mark": "before", "say": "A new leader, in a higher term. The client retries the writes that were in flight, and they go on."},
+    {"action": "put", "key": "after-crash", "value": "still writable", "say": "Four of five servers are a majority: the cluster still accepts writes."},
+    {"action": "restart", "node": "$old", "say": "Restart the old leader. It comes back with its log and its term from disk."},
+    {"action": "wait", "until": "caught_up", "node": "$old", "timeout": 20, "say": "Its first message from the new leader carries a higher term, so it becomes a follower and receives the entries it missed."},
+    {"action": "expect", "node": "$old", "role": "follower", "say": "The old leader is a follower now, with the same log as every other server."}
+  ]
+}

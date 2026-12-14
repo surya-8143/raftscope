@@ -1,0 +1,20 @@
+{
+  "title": "Minority partition cannot commit",
+  "description": "Cut the leader and one follower off from the other three. The old leader keeps accepting writes but can never commit them, while the majority elects a new leader and goes on. Linearizable reads refuse to return stale data.",
+  "steps": [
+    {"action": "reset", "config": {"check_quorum": false}, "say": "Five servers: a write commits once three of them have stored it. CheckQuorum is off, so a leader that loses its majority does not notice by itself."},
+    {"action": "wait", "until": "leader", "as": "old", "hold": 0},
+    {"action": "put", "key": "color", "value": "blue", "say": "Write color=blue. It commits on every server."},
+    {"action": "pick", "node": "follower", "as": "buddy", "hold": 0},
+    {"action": "partition", "groups": [["$old", "$buddy"], ["others"]], "say": "Cut the network: the leader and one follower on one side, the other three on the other.", "hold": 0.5},
+    {"action": "put", "node": "$old", "key": "color", "value": "red", "expect": "fail", "timeout": 2, "say": "Send color=red straight to the old leader. It appends the write to its log and replicates it to its one follower, but two of five is not a majority: the write never commits, and the client times out."},
+    {"action": "wait", "until": "leader", "except": ["$old", "$buddy"], "as": "new", "timeout": 15, "say": "Meanwhile the three servers on the other side stop hearing heartbeats and elect a leader of their own, in a higher term. For a moment there are two leaders, in different terms; only one of them can commit."},
+    {"action": "put", "key": "color", "value": "green", "say": "Write color=green through the new leader: the majority side commits it."},
+    {"action": "get", "node": "$old", "key": "color", "consistency": "stale", "expect_value": "blue", "say": "A stale read on the old leader answers from its own state machine: still blue."},
+    {"action": "get", "node": "$old", "key": "color", "expect": "fail", "timeout": 2, "say": "A linearizable read there does not answer: before replying, ReadIndex needs a majority to confirm that it still leads, and it cannot get one."},
+    {"action": "heal", "say": "Heal the network."},
+    {"action": "wait", "until": "caught_up", "node": "$old", "timeout": 20, "say": "The old leader hears the higher term and steps down. Its uncommitted color=red entry conflicts with the new leader's log and is erased; no client was ever told that it succeeded."},
+    {"action": "get", "node": "$old", "key": "color", "consistency": "stale", "expect_value": "green", "say": "Every server now holds color=green."},
+    {"action": "config", "config": {"check_quorum": true}, "hold": 0}
+  ]
+}

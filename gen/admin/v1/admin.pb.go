@@ -1765,6 +1765,182 @@ func (*CrashResponse) Descriptor() ([]byte, []int) {
 	return file_admin_v1_admin_proto_rawDescGZIP(), []int{20}
 }
 
+type ListKeysRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Only keys starting with prefix.
+	Prefix string `protobuf:"bytes,1,opt,name=prefix,proto3" json:"prefix,omitempty"`
+	// At most limit entries (default 100, at most 10000).
+	Limit         uint32 `protobuf:"varint,2,opt,name=limit,proto3" json:"limit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListKeysRequest) Reset() {
+	*x = ListKeysRequest{}
+	mi := &file_admin_v1_admin_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListKeysRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListKeysRequest) ProtoMessage() {}
+
+func (x *ListKeysRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_admin_v1_admin_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListKeysRequest.ProtoReflect.Descriptor instead.
+func (*ListKeysRequest) Descriptor() ([]byte, []int) {
+	return file_admin_v1_admin_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *ListKeysRequest) GetPrefix() string {
+	if x != nil {
+		return x.Prefix
+	}
+	return ""
+}
+
+func (x *ListKeysRequest) GetLimit() uint32 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
+type KeyValue struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Key           string                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	Value         []byte                 `protobuf:"bytes,2,opt,name=value,proto3" json:"value,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *KeyValue) Reset() {
+	*x = KeyValue{}
+	mi := &file_admin_v1_admin_proto_msgTypes[22]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *KeyValue) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*KeyValue) ProtoMessage() {}
+
+func (x *KeyValue) ProtoReflect() protoreflect.Message {
+	mi := &file_admin_v1_admin_proto_msgTypes[22]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use KeyValue.ProtoReflect.Descriptor instead.
+func (*KeyValue) Descriptor() ([]byte, []int) {
+	return file_admin_v1_admin_proto_rawDescGZIP(), []int{22}
+}
+
+func (x *KeyValue) GetKey() string {
+	if x != nil {
+		return x.Key
+	}
+	return ""
+}
+
+func (x *KeyValue) GetValue() []byte {
+	if x != nil {
+		return x.Value
+	}
+	return nil
+}
+
+type ListKeysResponse struct {
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Entries []*KeyValue            `protobuf:"bytes,1,rep,name=entries,proto3" json:"entries,omitempty"`
+	// More keys match than were returned.
+	Truncated bool `protobuf:"varint,2,opt,name=truncated,proto3" json:"truncated,omitempty"`
+	// The node's applied index when it read them, and its total key count.
+	Applied       uint64 `protobuf:"varint,3,opt,name=applied,proto3" json:"applied,omitempty"`
+	Keys          uint64 `protobuf:"varint,4,opt,name=keys,proto3" json:"keys,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListKeysResponse) Reset() {
+	*x = ListKeysResponse{}
+	mi := &file_admin_v1_admin_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListKeysResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListKeysResponse) ProtoMessage() {}
+
+func (x *ListKeysResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_admin_v1_admin_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListKeysResponse.ProtoReflect.Descriptor instead.
+func (*ListKeysResponse) Descriptor() ([]byte, []int) {
+	return file_admin_v1_admin_proto_rawDescGZIP(), []int{23}
+}
+
+func (x *ListKeysResponse) GetEntries() []*KeyValue {
+	if x != nil {
+		return x.Entries
+	}
+	return nil
+}
+
+func (x *ListKeysResponse) GetTruncated() bool {
+	if x != nil {
+		return x.Truncated
+	}
+	return false
+}
+
+func (x *ListKeysResponse) GetApplied() uint64 {
+	if x != nil {
+		return x.Applied
+	}
+	return 0
+}
+
+func (x *ListKeysResponse) GetKeys() uint64 {
+	if x != nil {
+		return x.Keys
+	}
+	return 0
+}
+
 var File_admin_v1_admin_proto protoreflect.FileDescriptor
 
 const file_admin_v1_admin_proto_rawDesc = "" +
@@ -1895,7 +2071,18 @@ const file_admin_v1_admin_proto_rawDesc = "" +
 	"\x06voters\x18\x01 \x03(\x04R\x06voters\x12\x1a\n" +
 	"\blearners\x18\x02 \x03(\x04R\blearners\"\x0e\n" +
 	"\fCrashRequest\"\x0f\n" +
-	"\rCrashResponse*l\n" +
+	"\rCrashResponse\"?\n" +
+	"\x0fListKeysRequest\x12\x16\n" +
+	"\x06prefix\x18\x01 \x01(\tR\x06prefix\x12\x14\n" +
+	"\x05limit\x18\x02 \x01(\rR\x05limit\"2\n" +
+	"\bKeyValue\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\fR\x05value\"\x8c\x01\n" +
+	"\x10ListKeysResponse\x12,\n" +
+	"\aentries\x18\x01 \x03(\v2\x12.admin.v1.KeyValueR\aentries\x12\x1c\n" +
+	"\ttruncated\x18\x02 \x01(\bR\ttruncated\x12\x18\n" +
+	"\aapplied\x18\x03 \x01(\x04R\aapplied\x12\x12\n" +
+	"\x04keys\x18\x04 \x01(\x04R\x04keys*l\n" +
 	"\x04Role\x12\x14\n" +
 	"\x10ROLE_UNSPECIFIED\x10\x00\x12\x11\n" +
 	"\rROLE_FOLLOWER\x10\x01\x12\x12\n" +
@@ -1937,7 +2124,7 @@ const file_admin_v1_admin_proto_rawDesc = "" +
 	"\x19EVENT_TYPE_CLIENT_REQUEST\x10\x19\x12\x1e\n" +
 	"\x1aEVENT_TYPE_CLIENT_RESPONSE\x10\x1a\x12\x1d\n" +
 	"\x19EVENT_TYPE_SETTING_CHANGE\x10\x1b\x12\x17\n" +
-	"\x13EVENT_TYPE_OVERFLOW\x10\x1c2\xde\x04\n" +
+	"\x13EVENT_TYPE_OVERFLOW\x10\x1c2\xa1\x05\n" +
 	"\fAdminService\x12D\n" +
 	"\tGetStatus\x12\x1a.admin.v1.GetStatusRequest\x1a\x1b.admin.v1.GetStatusResponse\x12O\n" +
 	"\fStreamEvents\x12\x1d.admin.v1.StreamEventsRequest\x1a\x1e.admin.v1.StreamEventsResponse0\x01\x12M\n" +
@@ -1947,7 +2134,8 @@ const file_admin_v1_admin_proto_rawDesc = "" +
 	"\aAddNode\x12\x18.admin.v1.AddNodeRequest\x1a\x19.admin.v1.AddNodeResponse\x12G\n" +
 	"\n" +
 	"RemoveNode\x12\x1b.admin.v1.RemoveNodeRequest\x1a\x1c.admin.v1.RemoveNodeResponse\x128\n" +
-	"\x05Crash\x12\x16.admin.v1.CrashRequest\x1a\x17.admin.v1.CrashResponseB\x91\x01\n" +
+	"\x05Crash\x12\x16.admin.v1.CrashRequest\x1a\x17.admin.v1.CrashResponse\x12A\n" +
+	"\bListKeys\x12\x19.admin.v1.ListKeysRequest\x1a\x1a.admin.v1.ListKeysResponseB\x91\x01\n" +
 	"\fcom.admin.v1B\n" +
 	"AdminProtoP\x01Z4github.com/surya-8143/raftscope/gen/admin/v1;adminv1\xa2\x02\x03AXX\xaa\x02\bAdmin.V1\xca\x02\bAdmin\\V1\xe2\x02\x14Admin\\V1\\GPBMetadata\xea\x02\tAdmin::V1b\x06proto3"
 
@@ -1964,7 +2152,7 @@ func file_admin_v1_admin_proto_rawDescGZIP() []byte {
 }
 
 var file_admin_v1_admin_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_admin_v1_admin_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
+var file_admin_v1_admin_proto_msgTypes = make([]protoimpl.MessageInfo, 25)
 var file_admin_v1_admin_proto_goTypes = []any{
 	(Role)(0),                          // 0: admin.v1.Role
 	(ProgressState)(0),                 // 1: admin.v1.ProgressState
@@ -1990,41 +2178,47 @@ var file_admin_v1_admin_proto_goTypes = []any{
 	(*RemoveNodeResponse)(nil),         // 21: admin.v1.RemoveNodeResponse
 	(*CrashRequest)(nil),               // 22: admin.v1.CrashRequest
 	(*CrashResponse)(nil),              // 23: admin.v1.CrashResponse
-	nil,                                // 24: admin.v1.NodeStatus.MembersEntry
+	(*ListKeysRequest)(nil),            // 24: admin.v1.ListKeysRequest
+	(*KeyValue)(nil),                   // 25: admin.v1.KeyValue
+	(*ListKeysResponse)(nil),           // 26: admin.v1.ListKeysResponse
+	nil,                                // 27: admin.v1.NodeStatus.MembersEntry
 }
 var file_admin_v1_admin_proto_depIdxs = []int32{
 	1,  // 0: admin.v1.PeerProgress.state:type_name -> admin.v1.ProgressState
 	0,  // 1: admin.v1.NodeStatus.role:type_name -> admin.v1.Role
 	3,  // 2: admin.v1.NodeStatus.progress:type_name -> admin.v1.PeerProgress
 	4,  // 3: admin.v1.NodeStatus.log_tail:type_name -> admin.v1.LogEntry
-	24, // 4: admin.v1.NodeStatus.members:type_name -> admin.v1.NodeStatus.MembersEntry
+	27, // 4: admin.v1.NodeStatus.members:type_name -> admin.v1.NodeStatus.MembersEntry
 	5,  // 5: admin.v1.NodeStatus.link_rules:type_name -> admin.v1.LinkRule
 	6,  // 6: admin.v1.GetStatusResponse.status:type_name -> admin.v1.NodeStatus
 	2,  // 7: admin.v1.Event.type:type_name -> admin.v1.EventType
 	0,  // 8: admin.v1.Event.role:type_name -> admin.v1.Role
 	9,  // 9: admin.v1.StreamEventsResponse.events:type_name -> admin.v1.Event
 	5,  // 10: admin.v1.SetLinkRulesRequest.rules:type_name -> admin.v1.LinkRule
-	7,  // 11: admin.v1.AdminService.GetStatus:input_type -> admin.v1.GetStatusRequest
-	10, // 12: admin.v1.AdminService.StreamEvents:input_type -> admin.v1.StreamEventsRequest
-	12, // 13: admin.v1.AdminService.SetLinkRules:input_type -> admin.v1.SetLinkRulesRequest
-	14, // 14: admin.v1.AdminService.SetConfig:input_type -> admin.v1.SetConfigRequest
-	16, // 15: admin.v1.AdminService.TransferLeadership:input_type -> admin.v1.TransferLeadershipRequest
-	18, // 16: admin.v1.AdminService.AddNode:input_type -> admin.v1.AddNodeRequest
-	20, // 17: admin.v1.AdminService.RemoveNode:input_type -> admin.v1.RemoveNodeRequest
-	22, // 18: admin.v1.AdminService.Crash:input_type -> admin.v1.CrashRequest
-	8,  // 19: admin.v1.AdminService.GetStatus:output_type -> admin.v1.GetStatusResponse
-	11, // 20: admin.v1.AdminService.StreamEvents:output_type -> admin.v1.StreamEventsResponse
-	13, // 21: admin.v1.AdminService.SetLinkRules:output_type -> admin.v1.SetLinkRulesResponse
-	15, // 22: admin.v1.AdminService.SetConfig:output_type -> admin.v1.SetConfigResponse
-	17, // 23: admin.v1.AdminService.TransferLeadership:output_type -> admin.v1.TransferLeadershipResponse
-	19, // 24: admin.v1.AdminService.AddNode:output_type -> admin.v1.AddNodeResponse
-	21, // 25: admin.v1.AdminService.RemoveNode:output_type -> admin.v1.RemoveNodeResponse
-	23, // 26: admin.v1.AdminService.Crash:output_type -> admin.v1.CrashResponse
-	19, // [19:27] is the sub-list for method output_type
-	11, // [11:19] is the sub-list for method input_type
-	11, // [11:11] is the sub-list for extension type_name
-	11, // [11:11] is the sub-list for extension extendee
-	0,  // [0:11] is the sub-list for field type_name
+	25, // 11: admin.v1.ListKeysResponse.entries:type_name -> admin.v1.KeyValue
+	7,  // 12: admin.v1.AdminService.GetStatus:input_type -> admin.v1.GetStatusRequest
+	10, // 13: admin.v1.AdminService.StreamEvents:input_type -> admin.v1.StreamEventsRequest
+	12, // 14: admin.v1.AdminService.SetLinkRules:input_type -> admin.v1.SetLinkRulesRequest
+	14, // 15: admin.v1.AdminService.SetConfig:input_type -> admin.v1.SetConfigRequest
+	16, // 16: admin.v1.AdminService.TransferLeadership:input_type -> admin.v1.TransferLeadershipRequest
+	18, // 17: admin.v1.AdminService.AddNode:input_type -> admin.v1.AddNodeRequest
+	20, // 18: admin.v1.AdminService.RemoveNode:input_type -> admin.v1.RemoveNodeRequest
+	22, // 19: admin.v1.AdminService.Crash:input_type -> admin.v1.CrashRequest
+	24, // 20: admin.v1.AdminService.ListKeys:input_type -> admin.v1.ListKeysRequest
+	8,  // 21: admin.v1.AdminService.GetStatus:output_type -> admin.v1.GetStatusResponse
+	11, // 22: admin.v1.AdminService.StreamEvents:output_type -> admin.v1.StreamEventsResponse
+	13, // 23: admin.v1.AdminService.SetLinkRules:output_type -> admin.v1.SetLinkRulesResponse
+	15, // 24: admin.v1.AdminService.SetConfig:output_type -> admin.v1.SetConfigResponse
+	17, // 25: admin.v1.AdminService.TransferLeadership:output_type -> admin.v1.TransferLeadershipResponse
+	19, // 26: admin.v1.AdminService.AddNode:output_type -> admin.v1.AddNodeResponse
+	21, // 27: admin.v1.AdminService.RemoveNode:output_type -> admin.v1.RemoveNodeResponse
+	23, // 28: admin.v1.AdminService.Crash:output_type -> admin.v1.CrashResponse
+	26, // 29: admin.v1.AdminService.ListKeys:output_type -> admin.v1.ListKeysResponse
+	21, // [21:30] is the sub-list for method output_type
+	12, // [12:21] is the sub-list for method input_type
+	12, // [12:12] is the sub-list for extension type_name
+	12, // [12:12] is the sub-list for extension extendee
+	0,  // [0:12] is the sub-list for field type_name
 }
 
 func init() { file_admin_v1_admin_proto_init() }
@@ -2039,7 +2233,7 @@ func file_admin_v1_admin_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_admin_v1_admin_proto_rawDesc), len(file_admin_v1_admin_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   22,
+			NumMessages:   25,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

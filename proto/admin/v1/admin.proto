@@ -32,6 +32,10 @@ service AdminService {
   rpc RemoveNode(RemoveNodeRequest) returns (RemoveNodeResponse);
   // Crash stops the node at once, as if its process were killed.
   rpc Crash(CrashRequest) returns (CrashResponse);
+  // ListKeys returns keys and values from this node's own state machine,
+  // in key order. It is a local (stale) read: on a node cut off from the
+  // leader it shows how far behind that node is.
+  rpc ListKeys(ListKeysRequest) returns (ListKeysResponse);
 }
 
 enum Role {
@@ -256,3 +260,24 @@ message RemoveNodeResponse {
 message CrashRequest {}
 
 message CrashResponse {}
+
+message ListKeysRequest {
+  // Only keys starting with prefix.
+  string prefix = 1;
+  // At most limit entries (default 100, at most 10000).
+  uint32 limit = 2;
+}
+
+message KeyValue {
+  string key = 1;
+  bytes value = 2;
+}
+
+message ListKeysResponse {
+  repeated KeyValue entries = 1;
+  // More keys match than were returned.
+  bool truncated = 2;
+  // The node's applied index when it read them, and its total key count.
+  uint64 applied = 3;
+  uint64 keys = 4;
+}

@@ -2,7 +2,7 @@
 
 **A replicated key-value database built on Raft consensus, written from scratch in Go, with a live visual chaos lab in the browser.**
 
-> Status: under construction. Done so far: Phase 0 (setup), Phase 1 (the pure Raft core with leader election and log replication, plus the deterministic simulator), Phase 2 (a crash-safe write-ahead log and crash recovery), Phase 3 (snapshots, log compaction and chunked snapshot transfer), Phase 4 (the key-value service over gRPC, with linearizable ReadIndex reads, exactly-once writes and a CLI) and Phase 5 (PreVote, CheckQuorum, leadership transfer, single-server membership changes with learners, the Admin service with an event stream, and fault injection on every link) and Phase 6 (a linearizability harness: real node processes are killed, partitioned and slowed down while clients run, and Porcupine checks every history). See [docs/PLAN.md](docs/PLAN.md) for the full plan.
+> Status: under construction. Done so far: Phase 0 (setup), Phase 1 (the pure Raft core with leader election and log replication, plus the deterministic simulator), Phase 2 (a crash-safe write-ahead log and crash recovery), Phase 3 (snapshots, log compaction and chunked snapshot transfer), Phase 4 (the key-value service over gRPC, with linearizable ReadIndex reads, exactly-once writes and a CLI), Phase 5 (PreVote, CheckQuorum, leadership transfer, single-server membership changes with learners, the Admin service with an event stream, and fault injection on every link), Phase 6 (a linearizability harness: real node processes are killed, partitioned and slowed down while clients run, and Porcupine checks every history) and Phase 7 (the gateway: a REST and WebSocket API for the dashboard, session recordings and five guided scenarios). See [docs/PLAN.md](docs/PLAN.md) for the full plan.
 
 ## What it is
 
@@ -25,6 +25,9 @@
 | `internal/events` | typed node events and a non-blocking emitter that counts what slow subscribers miss |
 | `internal/kv` | key-value state machine with client sessions, the KV gRPC service and the client library |
 | `internal/supervisor` | runs a local cluster of node processes |
+| `internal/gateway` | HTTP/WebSocket gateway: cluster status, event stream, chaos, KV, scenarios, benchmarks, recordings ([docs/API.md](docs/API.md)) |
+| `internal/bench` | closed-loop benchmark with HDR histograms |
+| `scenarios/` | the guided demos the gateway plays (JSON, embedded in the binary) |
 | `test/integration` | multi-node tests over real gRPC |
 | `test/linearizability` | Porcupine linearizability checks of real node processes under randomized faults |
 | `web/` | React + TypeScript dashboard |
@@ -45,8 +48,19 @@ On Linux/macOS, use `make build` and `make test`.
 ## Running a cluster
 
 ```powershell
-.\bin\raftscope.exe cluster --nodes 5 --fresh     # nodes n1..n5 on 127.0.0.1:9001..9005, data in .\data
+.\bin\raftscope.exe cluster --fresh     # nodes n1..n5 on 127.0.0.1:9001..9005, data in .\data, gateway on :8080
 ```
+
+This starts five node processes and the gateway, which serves the dashboard and its API at <http://localhost:8080>. The API can be used directly; [docs/API.md](docs/API.md) documents every endpoint and WebSocket message:
+
+```powershell
+curl.exe -X PUT --data-binary "hello" http://localhost:8080/api/kv/greeting
+curl.exe http://localhost:8080/api/cluster
+curl.exe -X POST http://localhost:8080/api/chaos/kill/leader
+curl.exe -X POST http://localhost:8080/api/scenarios/1-leader-crash/play
+```
+
+Five guided scenarios ship with the binary: a leader crash and re-election, a minority partition that cannot commit, Figure 8 of the Raft paper, a disruptive rejoin with PreVote off and on, and a wiped node catching up through a snapshot. Every session is recorded to `recordings\` as NDJSON, for replay. `raftscope gateway --peers ...` runs the gateway alone, for nodes started some other way.
 
 In another terminal:
 
@@ -58,7 +72,7 @@ In another terminal:
 .\bin\raftscope.exe kv del greeting
 ```
 
-The client finds the leader by itself and retries through leader changes. To watch a failover, find the leader in the cluster's log (`role changed ... role=leader`), type `kill <id>` into the cluster window (or `Stop-Process -Id <pid>`), and write again with `-v` to see the retries; `start <id>` brings the node back and it catches up. Writes carry a client session (client ID and sequence number), so a retried write executes exactly once.
+The client finds the leader by itself and retries through leader changes. To watch a failover from the terminal, find the leader in the cluster's log (`role changed ... role=leader`), type `kill <id>` into the cluster window (or `Stop-Process -Id <pid>`), and write again with `-v` to see the retries; `start <id>` brings the node back and it catches up. Writes carry a client session (client ID and sequence number), so a retried write executes exactly once.
 
 The cluster window also takes commands that go through each node's Admin service:
 

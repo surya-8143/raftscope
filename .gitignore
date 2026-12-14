@@ -10,6 +10,7 @@ coverage.*
 # Runtime data
 /data/
 /recordings/
+/tmp/
 *.wal
 *.snap
 

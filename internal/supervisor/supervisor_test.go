@@ -95,3 +95,80 @@ func TestStartKillStopAll(t *testing.T) {
 		}
 	}
 }
+
+func TestWipeForgetAddNode(t *testing.T) {
+	t.Setenv(helperEnv, "1")
+	out := &syncBuf{}
+	sup, err := New(Options{Nodes: 3, BasePort: 9600, DataDir: t.TempDir(), Exe: os.Args[0], Out: out})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sup.StopAll(0) })
+	for _, id := range sup.IDs() {
+		if err := sup.Start(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := sup.DataDir(2)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir+"/wal", []byte("entries"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := sup.Wipe(2); err == nil {
+		t.Fatal("wiped a running node")
+	}
+	if err := sup.Kill(2); err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.Wipe(2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("data directory still there: %v", err)
+	}
+	// Started again, the wiped node joins as a new server.
+	if err := sup.Start(2); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		joined := false
+		for _, l := range strings.Split(out.String(), "\n") {
+			joined = joined || (strings.HasPrefix(l, "[n2] args:") && strings.HasSuffix(strings.TrimSpace(l), "--join"))
+		}
+		if joined {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the wiped node did not start with --join:\n%s", out.String())
+		}
+	}
+
+	if err := sup.Forget(3); err == nil {
+		t.Fatal("forgot a running node")
+	}
+	if err := sup.Kill(3); err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.Forget(3); err != nil {
+		t.Fatal(err)
+	}
+	if ids := sup.IDs(); len(ids) != 2 || ids[0] != 1 || ids[1] != 2 {
+		t.Fatalf("IDs after forgetting n3: %v", ids)
+	}
+	if _, ok := sup.Peers()[3]; ok || sup.Addr(3) != "" {
+		t.Fatal("n3 is still a peer")
+	}
+	// IDs are never reused: the next node is n4, not n3.
+	if id, addr := sup.AddNode(); id != 4 || addr != "127.0.0.1:9603" {
+		t.Fatalf("added %v at %s, want n4 at 127.0.0.1:9603", id, addr)
+	}
+	if err := sup.Wipe(99); err == nil {
+		t.Fatal("wiped an unknown node")
+	}
+	if err := sup.Forget(99); err == nil {
+		t.Fatal("forgot an unknown node")
+	}
+}
